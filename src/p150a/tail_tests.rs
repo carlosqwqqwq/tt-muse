@@ -414,7 +414,7 @@ fn tail_abba() {
     let checksum = String::from_utf8(digest.stdout).unwrap();
     let build = checksum.split_whitespace().next().unwrap();
     let million = std::env::var("MUSE_KV").as_deref() == Ok("bfp4");
-    let mode = std::env::var("MUSE_WIDE").unwrap_or_else(|_| "baseline".into());
+    let mode = wide_mode_name();
     let settings = format!(
         "mlp{}-cross{}-bf16{}-v2{}-wide128{}",
         std::env::var("MUSE_MLP").unwrap_or_else(|_| "H".into()),

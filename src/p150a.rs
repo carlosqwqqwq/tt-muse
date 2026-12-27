@@ -98,13 +98,34 @@ fn fidelity() -> u32 {
         Ok(_) => panic!("MUSE_MLP must be H, H3, M1 or M2"),
     }
 }
-fn wide_mode(fidelity: u32) -> u32 {
-    match std::env::var("MUSE_WIDE").as_deref() {
-        Err(_) | Ok("baseline") => fidelity << 29,
-        Ok("A") => (1 << 18) | (1 << 29),
-        Ok("B") => (1 << 18) | (2 << 29),
-        Ok(_) => panic!("MUSE_WIDE must be baseline, A or B"),
+pub fn resolve_wide(raw: Option<&str>) -> &'static str {
+    match raw {
+        None | Some("B") => "B",
+        Some("A") => "A",
+        Some("baseline" | "0" | "off") => "baseline",
+        Some(_) => panic!("MUSE_WIDE must be B, A, or baseline"),
     }
+}
+pub fn wide_mode_name() -> &'static str {
+    resolve_wide(std::env::var("MUSE_WIDE").ok().as_deref())
+}
+fn wide_mode(fidelity: u32) -> u32 {
+    match wide_mode_name() {
+        "baseline" => fidelity << 29,
+        "A" => (1 << 18) | (1 << 29),
+        "B" => (1 << 18) | (2 << 29),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn wide_mode_defaults_to_b_and_supports_opt_out() {
+    assert_eq!(resolve_wide(None), "B");
+    assert_eq!(resolve_wide(Some("B")), "B");
+    assert_eq!(resolve_wide(Some("A")), "A");
+    assert_eq!(resolve_wide(Some("baseline")), "baseline");
+    assert_eq!(resolve_wide(Some("0")), "baseline");
+    assert_eq!(resolve_wide(Some("off")), "baseline");
 }
 fn million_mode(fidelity: u32) -> u32 {
     let mode = wide_mode(fidelity);
@@ -188,18 +209,18 @@ impl Card {
     /// Consume complete 512-token chunks. A partial tail stays on batch().
     pub fn long_prefix(&mut self, m: &Model<'_>, ids: &[usize]) -> (usize, Vec<f32>) {
         let base = self.pos;
-        let wide = std::env::var("MUSE_WIDE").ok();
+        let wide = wide_mode_name();
         let optimized = cfg!(all(muse_peak, muse_seed_layer))
             && (!self.million || self.million_wide());
         let v2 = v2_enabled();
-        if base != 0 && (!policy::can_append(optimized, wide.as_deref(), v2, base, self.packed_prefix)
+        if base != 0 && (!policy::can_append(optimized, Some(wide), v2, base, self.packed_prefix)
             || legacy_prefill_trace() || (self.taps && self.tap_start < base))
         {
             return (0, vec![]);
         }
         if !policy::long(
             optimized,
-            wide.as_deref(),
+            Some(wide),
             self.million,
             v2,
             ids.len(),
@@ -1340,7 +1361,7 @@ impl Card {
         let pc = b >= 4 && std::env::var("MUSE_PC_DECODE").as_deref() == Ok("1");
         assert!(matches!(b, 2 | 4 | 8 | 16 | 32) && steps > 0);
         assert!(b != 32 || pc, "B=32 requires MUSE_PC_DECODE=1");
-        let wide = pc && std::env::var("MUSE_WIDE").as_deref() == Ok("B");
+        let wide = pc && wide_mode_name() == "B";
         assert!(
             prompts
                 .iter()

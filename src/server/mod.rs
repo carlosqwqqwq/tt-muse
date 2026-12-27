@@ -33,6 +33,7 @@ struct Config {
     limit: usize,
     defaults: SamplingParams,
     level: String,
+    assistant: bool,
     cached: AtomicUsize,
 }
 
@@ -73,6 +74,7 @@ pub fn serve<E: InferenceEngine>(
 
         Some(Box::new(s) as Socket)
     });
+    let assistant = engine.has_assistant();
     dispatch(
         sockets,
         engine,
@@ -81,6 +83,7 @@ pub fn serve<E: InferenceEngine>(
             limit,
             defaults,
             level,
+            assistant,
             cached: AtomicUsize::new(0),
         },
     )

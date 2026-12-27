@@ -819,15 +819,30 @@ use crate::{
 use tt_bare::{Device, Memory, matrix::Tile};
 include!("draft_layout.rs.in");
 const PANEL: usize = 18432;
+fn env_enabled(raw: Option<&str>, default: bool) -> bool {
+    match raw {
+        None => default,
+        Some("0" | "false" | "off") => false,
+        Some(_) => true,
+    }
+}
+pub(crate) fn draft_head_mode(raw: Option<&str>) -> &'static str {
+    match raw {
+        None | Some("bfp4") => "bfp4",
+        Some("bfp8") => "bfp8",
+        Some("host" | "fp32" | "0" | "off") => "host",
+        Some(_) => panic!("MUSE_DFLASH_HEAD must be bfp4, bfp8, or host"),
+    }
+}
 pub(crate) fn native() -> bool {
-    std::env::var("MUSE_DFLASH_NATIVE").as_deref() == Ok("1")
-        && std::env::var("MUSE_DFLASH_RESIDENT").as_deref() != Ok("0")
+    env_enabled(std::env::var("MUSE_DFLASH_NATIVE").ok().as_deref(), true)
+        && env_enabled(std::env::var("MUSE_DFLASH_RESIDENT").ok().as_deref(), true)
 }
 pub(crate) fn native_head() -> bool {
     native()
         && matches!(
-            std::env::var("MUSE_DFLASH_HEAD").as_deref(),
-            Ok("bfp4" | "bfp8")
+            draft_head_mode(std::env::var("MUSE_DFLASH_HEAD").ok().as_deref()),
+            "bfp4" | "bfp8"
         )
 }
 fn body8() -> bool {
@@ -837,7 +852,48 @@ fn fc8() -> bool {
     !body8() && native() && std::env::var("MUSE_DFLASH_FC").as_deref() == Ok("bfp8")
 }
 fn head8() -> bool {
-    native() && std::env::var("MUSE_DFLASH_HEAD").as_deref() == Ok("bfp8")
+    native() && draft_head_mode(std::env::var("MUSE_DFLASH_HEAD").ok().as_deref()) == "bfp8"
+}
+pub fn runtime_summary(mode: Mode) -> String {
+    let tree = match mode {
+        Mode::Dynamic => "dynamic".to_string(),
+        Mode::Expected(b) => format!("expected({b})"),
+        Mode::Linear(b) => format!("linear({b})"),
+        Mode::Chain32 => "chain32".to_string(),
+    };
+    let draft = if native() {
+        format!(
+            "native-{}",
+            draft_head_mode(std::env::var("MUSE_DFLASH_HEAD").ok().as_deref())
+        )
+    } else {
+        "host".to_string()
+    };
+    let packed = env_enabled(std::env::var("MUSE_VERIFY_PACKED").ok().as_deref(), true)
+        && !env_enabled(std::env::var("MUSE_VERIFY_LEGACY").ok().as_deref(), false);
+    let share = env_enabled(std::env::var("MUSE_SHARE_KV").ok().as_deref(), true);
+    format!(
+        "{tree}/{draft}{}{}",
+        if packed { "/packed" } else { "" },
+        if share { "/share-kv" } else { "" }
+    )
+}
+
+#[test]
+fn dflash_runtime_defaults_are_optimal_and_opt_out_works() {
+    assert!(env_enabled(None, true));
+    assert!(env_enabled(Some("1"), true));
+    assert!(!env_enabled(Some("0"), true));
+    assert!(!env_enabled(Some("off"), true));
+    assert!(!env_enabled(Some("false"), true));
+    assert!(!env_enabled(None, false));
+    assert!(env_enabled(Some("1"), false));
+    assert_eq!(draft_head_mode(None), "bfp4");
+    assert_eq!(draft_head_mode(Some("bfp4")), "bfp4");
+    assert_eq!(draft_head_mode(Some("bfp8")), "bfp8");
+    assert_eq!(draft_head_mode(Some("host")), "host");
+    assert_eq!(draft_head_mode(Some("fp32")), "host");
+    assert_eq!(draft_head_mode(Some("0")), "host");
 }
 pub(crate) fn draft_flags() -> u32 {
     (native() as u32) << 29 | (fc8() as u32) << 28
@@ -1522,11 +1578,9 @@ const _: () = {
     assert!(TREE_OUT + 65 * 65536 <= schedule::COMPACT);
 };
 fn verify_tree(c: &mut Card, m: &Model<'_>, tree: &Tree) -> (Vec<usize>, Vec<f32>) {
-    // BFP8 split changes crossed the raw logit parity gate on P150a.
-    // Keep that variant opt-in while exposing the same kernel to A/B tests.
     let packed = c.pos >= 2048
-        && (c.million || std::env::var_os("MUSE_VERIFY_PACKED").is_some())
-        && std::env::var_os("MUSE_VERIFY_LEGACY").is_none();
+        && env_enabled(std::env::var("MUSE_VERIFY_PACKED").ok().as_deref(), true)
+        && !env_enabled(std::env::var("MUSE_VERIFY_LEGACY").ok().as_deref(), false);
     verify_tree_path(c, m, tree, packed)
 }
 fn verify_tree_path(
@@ -1535,7 +1589,13 @@ fn verify_tree_path(
     tree: &Tree,
     packed: bool,
 ) -> (Vec<usize>, Vec<f32>) {
-    verify_panels(c, m, tree, packed, std::env::var_os("MUSE_SHARE_KV").is_some())
+    verify_panels(
+        c,
+        m,
+        tree,
+        packed,
+        env_enabled(std::env::var("MUSE_SHARE_KV").ok().as_deref(), true),
+    )
 }
 fn verify_panels(
     c: &mut Card,
@@ -1549,7 +1609,7 @@ fn verify_panels(
     let fast = matches!(n, 8 | 16 | 32)
         && (c.tree_format() != 2 || n <= 16)
         && std::env::var_os("MUSE_VERIFY_SMALL").is_none();
-    let fp32 = fast && std::env::var_os("MUSE_VERIFY_FP32").is_some();
+    let fp32 = fast && env_enabled(std::env::var("MUSE_VERIFY_FP32").ok().as_deref(), true);
     let online = fp32 && n == 8 && (1..=128).contains(&c.pos) && c.tree_format() == 0;
     // B=16 seeds packed KV immediately. Tree commit also maintains the
     // FP32 mirror, so we can switch after the first complete 64-key panel.
@@ -1717,7 +1777,7 @@ fn verify_panels(
     } else {
         crate::kernels::verify_tree_trace
     };
-    let wide = std::env::var("MUSE_WIDE").as_deref() == Ok("B");
+    let wide = crate::p150a::wide_mode_name() == "B";
     crate::perfetto::set_batch(n);
     let args = [c.pos as u32 | (n as u32) << 20 | (wide as u32) << 29; 120];
     crate::perfetto::launch(

@@ -19,7 +19,7 @@
 - **KV キャッシュ形式:**
   - **Hybrid（`bfp4` / `hybrid`、単一ストリームの既定）:** Global Attention の 13 層を BFP4、Sliding Window の 39 層を BFP8 で保持し、32 GB カード単体で最大 **1,048,576 トークン**のコンテキストに対応します。
   - **BFP8（`--kv bfp8`、`--batch > 1` の既定）:** 全 52 層を BFP8 で保持します。総 KV 容量は **262,144 トークン**で、並列バッチ実行時は各ストリームに均等分割されます（`prompt_tokens + max_tokens <= 262,144 / B`）。これまでの試験では、単一ストリームの貪欲法による通常デコードにより近い結果を得ています。
-- **投機デコード（DFlash2）:** `--assistant DIR` を指定すると 5 層の DFlash2 ドラフトモデルを有効化できます（`--tree-mode dynamic|expected|linear|chain32`、既定 `dynamic`）。投機デコードは貪欲法と互換のあるサンプリングかつペナルティ未設定・タップ有効時に動作し、条件を満たさない場合は通常デコードへフォールバックします。ホスト側でのプロンプトの N-gram 検索（`MUSE_NGRAM=1`）や、単一ストリーム（B=1）での再検証機能（`--verify-guard` / `--verify-guard-margin`）も利用できます。
+- **投機デコード（DFlash2）:** 隣接する `<model_dir>-assistant` ディレクトリ（または `MUSE_ASSISTANT_DIR` / `--assistant DIR`）が存在する場合、既定でネイティブ BFP4 ドラフト・パック共有 KV 検証・`--tree-mode dynamic` による 5 層 DFlash2 を自動有効化します（無効化する場合は `--no-assistant`）。投機デコードは貪欲法と互換のあるサンプリングかつペナルティ未設定・タップ有効時に動作し、条件を満たさない場合は通常デコードへフォールバックします。ホスト側でのプロンプトの N-gram 検索（`MUSE_NGRAM=1`）や、単一ストリーム（B=1）での再検証機能（`--verify-guard` / `--verify-guard-margin`）も利用できます。
 - **画像入力（Vision）** は HTTP サーバーと単一ストリームの `--device` モードで P150a を使用します。CLI では `--image PATH` を指定します。画像だけを CPU の FP32 実装で処理する場合は `MUSE_VISION_CPU=1`、テキスト生成も CPU で実行する場合は `--cpu-ref` を指定します。
 - **HTTP API と WebUI:** `--serve ADDR` で **OpenAI 互換 API**（`POST /v1/chat/completions`・`POST /v1/completions`・`GET /v1/models`・`GET /v1/models/{id}`）と **Anthropic Messages 互換 API**（`POST /v1/messages`・`POST /v1/messages/count_tokens`）の両方を公開します。SSE ストリーミング、`reasoning_content` / `thinking` ブロック、`tool_calls` / `tool_use`、画像添付、chunked リクエストボディ、プレフィックス KV キャッシュに対応し、`/` の WebUI では Markdown テーブル・LaTeX/KaTeX 数式表示・日本語 IME 変換確定対応・カード型 Function Calling UI・ブラウザ側 PDF テキスト抽出／画像変換アップロード（`PDF.js`）・`IndexedDB` 会話履歴管理を利用できます。**注意:** 認証や TLS は内蔵していないため、ループバック（`127.0.0.1`）で待ち受けるか、認証付きリバースプロキシの背後に配置してください。
 
@@ -43,40 +43,33 @@ cargo test --release --locked
 
 ### モデルディレクトリの指定
 
-モデルディレクトリの優先順位は `--model DIR` → `MUSE_MODEL_DIR` → `./Muse-Glimmer-1.5-30B-NVFP4` です。DFlash2 のアシスタントモデルの重みは `--assistant DIR`（実機テストでは `MUSE_ASSISTANT_DIR`）で指定します。
+モデルディレクトリの優先順位は `--model DIR` → `MUSE_MODEL_DIR` → `./Muse-Glimmer-1.5-30B-NVFP4` です。DFlash2 のアシスタントモデルは `--assistant DIR` → `MUSE_ASSISTANT_DIR` → `<model_dir>-assistant`（`config.json` が存在する場合）の順で自動検出されます。投機デコードを無効にする場合は `--no-assistant`（または `MUSE_ASSISTANT_DIR=0`）を指定してください。
 
 ### OpenAI / Anthropic 互換サーバーと WebUI
 
 ```sh
-export MUSE_MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4
-
-./target/release/tt-muse --serve 127.0.0.1:8080 \
-    --assistant /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-    --tree-mode dynamic
+./target/release/tt-muse --model /path/to/Muse-Glimmer-1.5-30B-NVFP4 --serve 127.0.0.1:8080
 ```
 
-ブラウザで `http://127.0.0.1:8080/` を開くと、Markdown テーブル・KaTeX 数式表示・日本語 IME 対応入力・Function Calling カード・画像／PDF アップロード（ブラウザ側でのテキスト抽出＆Vision 画像変換）・会話履歴管理（検索・名前変更・Export/Import）を備えた WebUI を利用できます。同一ポートで OpenAI 互換 API（`/v1/chat/completions`, `/v1/completions`, `/v1/models`）と Anthropic Messages 互換 API（`/v1/messages`, `/v1/messages/count_tokens`）の両方に接続できます。
+これだけで P150a の推奨最適設定（Hybrid 1M KV、Mode B Prefill、8 スナップショット Prefix KV キャッシュ、デバイス上 Vision、および `<model_dir>-assistant` があれば DFlash2 動的ツリー＋ネイティブ BFP4 ドラフト＋パック共有 KV 検証）が既定で有効になります。ブラウザで `http://127.0.0.1:8080/` を開くと、Markdown テーブル・KaTeX 数式表示・日本語 IME 対応入力・Function Calling カード・画像／PDF アップロード（ブラウザ側でのテキスト抽出＆Vision 画像変換）・会話履歴管理（検索・名前変更・Export/Import）を備えた WebUI を利用できます。同一ポートで OpenAI 互換 API（`/v1/chat/completions`, `/v1/completions`, `/v1/models`）と Anthropic Messages 互換 API（`/v1/messages`, `/v1/messages/count_tokens`）の両方に接続できます。
 
 ### CLI 実行例
 
 ```sh
 BIN=./target/release/tt-muse
 MODEL=/path/to/Muse-Glimmer-1.5-30B-NVFP4
-AST=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 
-# 1. 単一ストリーム推論（既定 Hybrid 1M KV）
-"$BIN" --model "$MODEL" --device --chat \
-    --prompt 'Explain how a CPU cache works.' --max-tokens 256
-
-# 2. DFlash2 投機デコード（ネイティブ BFP4 ドラフト + 動的ツリー）
-MUSE_DFLASH_NATIVE=1 MUSE_DFLASH_HEAD=bfp4 MUSE_VERIFY_PACKED=1 MUSE_SHARE_KV=1 \
-    "$BIN" --model "$MODEL" --device --chat --assistant "$AST" --tree-mode dynamic \
+# 1. 単一ストリーム推論（既定で P150a 実行・Hybrid 1M KV・Mode B・DFlash2 自動有効）
+"$BIN" --model "$MODEL" --chat \
     --prompt 'Write a lock-free ring buffer in Rust.' --max-tokens 256
 
-# 3. BFP8 KV + 短いコンテキストでの FP32 検証
-MUSE_DFLASH_NATIVE=1 MUSE_DFLASH_HEAD=bfp4 MUSE_VERIFY_PACKED=1 MUSE_SHARE_KV=1 MUSE_VERIFY_FP32=1 \
-    "$BIN" --model "$MODEL" --kv bfp8 --device --greedy \
-    --assistant "$AST" --tree-mode expected --tree-budget 7 \
+# 2. 投機デコードなしの通常デコード（Plain B=1）
+"$BIN" --model "$MODEL" --no-assistant --chat \
+    --prompt 'Explain how a CPU cache works.' --max-tokens 256
+
+# 3. BFP8 KV（短文での FP32 検証は既定で有効）
+"$BIN" --model "$MODEL" --kv bfp8 --greedy \
+    --tree-mode expected --tree-budget 7 \
     --prompt 'Explain how a CPU cache works.' --max-tokens 128
 
 # 4. 並列バッチデコード（独立ストリーム、BFP8 KV を自動選択）
@@ -92,7 +85,7 @@ MUSE_DFLASH_NATIVE=1 MUSE_DFLASH_HEAD=bfp4 MUSE_VERIFY_PACKED=1 MUSE_SHARE_KV=1 
 
 以下はすべて 1 枚の Blackhole P150a でカードを専有した状態での実測値です。Prefill の電力とスループット内訳は [`docs/prefill.csv`](docs/prefill.csv) およびインタラクティブグラフ [`docs/prefill.html`](docs/prefill.html)（ローカルに保存してブラウザで開いてください。GitHub 上では HTML ソースとして表示されます）で確認できます。
 
-### Prefill（Mode B: Attention HiFi2・MLP LoFi、`MUSE_WIDE=B`）
+### Prefill（Mode B 既定: Attention HiFi2・MLP LoFi、`MUSE_WIDE=B`）
 
 表中の「追記 4K」は、指定した終了コンテキスト長まで **4,096 トークンを追記**する際の実測値です（0 からのフル Prefill ではありません）。
 
@@ -136,15 +129,15 @@ BFP8 の 262,144 トークン容量は各ストリームに均等分割されま
 | オプション / 環境変数 | 内容 |
 | --- | --- |
 | `--model DIR` / `MUSE_MODEL_DIR` | Muse Glimmer 1.5 30B NVFP4 チェックポイントのパス |
-| `--assistant DIR` | DFlash2 投機デコードを有効化（貪欲法と互換のあるサンプリング・ペナルティ未設定時に動作） |
+| `--assistant DIR` / `--no-assistant` | DFlash2 投機デコードのモデル指定または無効化（既定で `MUSE_ASSISTANT_DIR` または `<model_dir>-assistant` を自動検出） |
 | `--kv bfp4\|hybrid\|bfp8` / `MUSE_KV` | KV 形式を選択（B=1 は `bfp4`/`hybrid`、`--batch > 1` は `bfp8` が既定） |
 | `--tree-mode dynamic\|expected\|linear\|chain32` | 投機ツリーの選択方式（既定 `dynamic`）。`--tree-budget`（既定 `15`）は `expected` で `7\|15\|31\|63`、`linear` で `7\|15` を指定 |
 | `--verify-guard` / `MUSE_DFLASH_GUARD=1` | 採用候補のトークンを単一ストリーム（B=1）で 1 つずつ再検証し、貪欲法での一致を保証 |
 | `--verify-guard-margin GAP` | Top-1/Top-2 ロジット差が `GAP` 未満のトークンだけを B=1 で個別に再検証 |
-| `MUSE_WIDE=B` | Mode B Prefill（Attention HiFi2・MLP LoFi）を有効化 |
-| `MUSE_DFLASH_NATIVE=1`, `MUSE_DFLASH_HEAD=bfp4` | デバイス上のネイティブ BFP4 DFlash2 ドラフトを有効化 |
-| `MUSE_VERIFY_PACKED=1`, `MUSE_SHARE_KV=1` | `pos >= 2048` でのパック検証（Hybrid では自動有効）と、対象となる高速 B=8/16 経路での共有プレフィックス Split-KV 検証を有効化 |
-| `MUSE_VERIFY_FP32=1` | BFP8 の短いコンテキストで共有プレフィックス FP32 検証を使用（B=8 は `pos` 1–128、B=16 は 65–128 の条件付きミラー） |
+| `MUSE_WIDE=B\|A\|baseline` | Prefill 精度モード（既定 `B`: Attention HiFi2・MLP LoFi。無効化は `baseline` または `0`） |
+| `MUSE_DFLASH_NATIVE`, `MUSE_DFLASH_HEAD` | デバイス上の DFlash2 ドラフト（既定 `1` / `bfp4`。変更は `MUSE_DFLASH_NATIVE=0` や `MUSE_DFLASH_HEAD=bfp8\|host`） |
+| `MUSE_VERIFY_PACKED`, `MUSE_SHARE_KV` | `pos >= 2048` でのパック検証と高速 B=8/16 経路の共有プレフィックス Split-KV 検証（いずれも既定 `1`、無効化は `0`） |
+| `MUSE_VERIFY_FP32` | BFP8 の短いコンテキストでの共有プレフィックス FP32 検証（B=8 は `pos` 1–128、B=16 は 65–128 の条件付きミラー。既定 `1`、無効化は `0`） |
 | `MUSE_NGRAM=1` | ホスト側でのプロンプトの N-gram 検索を DFlash2 と併用（`expected` モード・budget 7/15・常駐ドラフト有効・非プロファイル時に動作。`--verify-guard-margin` 未指定時は全件再検証を有効化） |
 | `--trace-perfetto PATH --perfetto-steps N` | 全 120 タイル・600 ハートの Perfetto JSON トレースを記録（[docs/PERFETTO_NOTES.md](docs/PERFETTO_NOTES.md)） |
 

@@ -150,11 +150,12 @@ pub(super) fn route(mut s: Socket, c: &Config, tx: mpsc::SyncSender<Job>) -> io:
             "200 OK",
             JSON,
             &format!(
-                r#"{{"status":"ok","model":"{MODEL}","kv_mode":"{}","max_context":{},"cached_tokens":{},"wide_mode":{},"apis":["openai","anthropic"]}}"#,
+                r#"{{"status":"ok","model":"{MODEL}","kv_mode":"{}","max_context":{},"cached_tokens":{},"wide_mode":{},"assistant":{},"apis":["openai","anthropic"]}}"#,
                 c.kv,
                 c.limit,
                 c.cached.load(Relaxed),
-                quote(&std::env::var("MUSE_WIDE").unwrap_or_else(|_| "baseline".into()))
+                quote(crate::p150a::wide_mode_name()),
+                c.assistant
             ),
         ),
         (Some("GET"), "/v1/models") => reply(

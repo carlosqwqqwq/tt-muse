@@ -19,7 +19,7 @@ The project currently targets x86-64 Linux with one Blackhole P150a card.
 - **KV cache modes:**
   - **Hybrid (`bfp4` / `hybrid`, default for single-stream):** BFP4 on the 13 global attention layers and BFP8 on the 39 sliding-window layers, fitting up to **1,048,576 tokens** on one 32 GB card.
   - **BFP8 (`--kv bfp8`, default for `--batch > 1`):** BFP8 on all 52 layers, with a **262,144-token** total KV budget shared across streams (`prompt_tokens + max_tokens <= 262,144 / B`) and closer agreement to non-speculative single-stream greedy decoding in our tests.
-- **Speculative decoding (DFlash2):** Pass `--assistant DIR` to enable the 5-layer DFlash2 draft model (`--tree-mode dynamic|expected|linear|chain32`, default `dynamic`). Speculative decoding activates only under greedy-compatible sampling with neutral repetition/presence/frequency penalties and available taps; otherwise generation falls back to ordinary decoding. Optional host prompt N-gram lookup (`MUSE_NGRAM=1`) and serial verification against single-stream greedy decoding (`--verify-guard` / `--verify-guard-margin`) are supported.
+- **Speculative decoding (DFlash2):** Automatically enabled when a sibling `<model_dir>-assistant` directory (or `MUSE_ASSISTANT_DIR` / `--assistant DIR`) is present, using native on-device BFP4 drafting, packed split-KV verification, and `--tree-mode dynamic` by default (`--no-assistant` disables it). Speculative decoding activates under greedy-compatible sampling with neutral repetition/presence/frequency penalties and available taps; otherwise generation falls back to ordinary decoding. Optional host prompt N-gram lookup (`MUSE_NGRAM=1`) and serial verification against single-stream greedy decoding (`--verify-guard` / `--verify-guard-margin`) are supported.
 - **Vision input** runs on the P150a in the HTTP server and single-stream `--device` mode. Pass `--image PATH` to the CLI. Set `MUSE_VISION_CPU=1` for host FP32 vision with device text generation, or use `--cpu-ref` to run both on the CPU.
 - **Serving & UI:** `--serve ADDR` exposes both **OpenAI-compatible** (`POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`, `GET /v1/models/{id}`) and **Anthropic Messages-compatible** (`POST /v1/messages`, `POST /v1/messages/count_tokens`) APIs with SSE streaming, `reasoning_content` / `thinking` blocks, `tool_calls` / `tool_use`, image attachments, chunked request bodies, prefix KV caching, and a built-in WebUI at `/` supporting Markdown tables, LaTeX/KaTeX math, Japanese IME-safe input, structured tool-call cards, browser-side PDF text/image import (`PDF.js`), and persistent `IndexedDB` chat history. **Note:** The HTTP server has no built-in authentication or TLS; bind to loopback (`127.0.0.1`) or place it behind an authenticated reverse proxy.
 
@@ -43,40 +43,33 @@ The build and default unit tests require no Tenstorrent hardware and no model we
 
 ### Model paths
 
-Model directory precedence is `--model DIR` → `MUSE_MODEL_DIR` → `./Muse-Glimmer-1.5-30B-NVFP4`. DFlash2 assistant weights are passed via `--assistant DIR` (or `MUSE_ASSISTANT_DIR` in ignored hardware tests).
+Model directory precedence is `--model DIR` → `MUSE_MODEL_DIR` → `./Muse-Glimmer-1.5-30B-NVFP4`. DFlash2 assistant weights are resolved automatically from `--assistant DIR` → `MUSE_ASSISTANT_DIR` → `<model_dir>-assistant` (when `config.json` is present); pass `--no-assistant` (or `MUSE_ASSISTANT_DIR=0`) to run without speculative decoding.
 
 ### OpenAI / Anthropic-compatible server and WebUI
 
 ```sh
-export MUSE_MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4
-
-./target/release/tt-muse --serve 127.0.0.1:8080 \
-    --assistant /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-    --tree-mode dynamic
+./target/release/tt-muse --model /path/to/Muse-Glimmer-1.5-30B-NVFP4 --serve 127.0.0.1:8080
 ```
 
-Open `http://127.0.0.1:8080/` in a browser for the interactive WebUI (Markdown tables, LaTeX math via KaTeX, Japanese IME-safe input, structured Function Calling cards, image & browser-side PDF text/image upload, persistent conversation history, and sampling controls). Clients using either the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) or the Anthropic Messages API (`/v1/messages`, `/v1/messages/count_tokens`) can connect directly to the same address.
+By default, this launches with the recommended P150a settings: Hybrid 1M KV (`bfp4`), Mode B prefill (`MUSE_WIDE=B`), 8-checkpoint prefix KV cache, on-device Vision, and DFlash2 dynamic speculative decoding with native BFP4 drafting + packed shared-KV verification (whenever `<model_dir>-assistant` exists). Open `http://127.0.0.1:8080/` in a browser for the interactive WebUI (Markdown tables, LaTeX math via KaTeX, Japanese IME-safe input, structured Function Calling cards, image & browser-side PDF text/image upload, persistent conversation history, and sampling controls). Clients using either the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) or the Anthropic Messages API (`/v1/messages`, `/v1/messages/count_tokens`) can connect directly to the same address.
 
 ### CLI examples
 
 ```sh
 BIN=./target/release/tt-muse
 MODEL=/path/to/Muse-Glimmer-1.5-30B-NVFP4
-AST=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 
-# 1. Single-stream chat (default Hybrid 1M KV)
-"$BIN" --model "$MODEL" --device --chat \
-    --prompt 'Explain how a CPU cache works.' --max-tokens 256
-
-# 2. DFlash2 speculative decoding (native BFP4 draft + dynamic tree)
-MUSE_DFLASH_NATIVE=1 MUSE_DFLASH_HEAD=bfp4 MUSE_VERIFY_PACKED=1 MUSE_SHARE_KV=1 \
-    "$BIN" --model "$MODEL" --device --chat --assistant "$AST" --tree-mode dynamic \
+# 1. Single-stream chat on P150a (defaults: Hybrid 1M KV, Mode B prefill, auto DFlash2 dynamic)
+"$BIN" --model "$MODEL" --chat \
     --prompt 'Write a lock-free ring buffer in Rust.' --max-tokens 256
 
-# 3. BFP8 KV with short-context FP32 verify
-MUSE_DFLASH_NATIVE=1 MUSE_DFLASH_HEAD=bfp4 MUSE_VERIFY_PACKED=1 MUSE_SHARE_KV=1 MUSE_VERIFY_FP32=1 \
-    "$BIN" --model "$MODEL" --kv bfp8 --device --greedy \
-    --assistant "$AST" --tree-mode expected --tree-budget 7 \
+# 2. Single-stream chat without speculative decoding (Plain B=1)
+"$BIN" --model "$MODEL" --no-assistant --chat \
+    --prompt 'Explain how a CPU cache works.' --max-tokens 256
+
+# 3. BFP8 KV with short-context FP32 verify (enabled by default for --kv bfp8)
+"$BIN" --model "$MODEL" --kv bfp8 --greedy \
+    --tree-mode expected --tree-budget 7 \
     --prompt 'Explain how a CPU cache works.' --max-tokens 128
 
 # 4. Parallel batched decode (independent streams; auto-selects BFP8 KV)
@@ -92,7 +85,7 @@ MUSE_DFLASH_NATIVE=1 MUSE_DFLASH_HEAD=bfp4 MUSE_VERIFY_PACKED=1 MUSE_SHARE_KV=1 
 
 All numbers below were measured on a single Blackhole P150a card with exclusive access. Prefill throughput and power breakdowns are available in [`docs/prefill.csv`](docs/prefill.csv) and in the standalone Japanese interactive chart [`docs/prefill.html`](docs/prefill.html) (download and open locally in a browser; GitHub displays HTML source directly).
 
-### Prefill (Mode B: HiFi2 attention, LoFi MLP; `MUSE_WIDE=B`)
+### Prefill (Mode B default: HiFi2 attention, LoFi MLP; `MUSE_WIDE=B`)
 
 Each `append` row measures appending **4,096 new tokens** ending at the stated context length (not a full cold prefill from zero).
 
@@ -136,15 +129,15 @@ The 262,144-token BFP8 KV pool is divided evenly across streams (`prompt_tokens 
 | Option / variable | Purpose |
 | --- | --- |
 | `--model DIR` / `MUSE_MODEL_DIR` | Path to the Muse Glimmer 1.5 30B NVFP4 checkpoint |
-| `--assistant DIR` | Enable DFlash2 speculative decoding using the assistant checkpoint (greedy-compatible sampling with neutral penalties) |
+| `--assistant DIR` / `--no-assistant` | Override or disable DFlash2 speculative decoding (auto-discovers `MUSE_ASSISTANT_DIR` or `<model_dir>-assistant` by default) |
 | `--kv bfp4\|hybrid\|bfp8` / `MUSE_KV` | Select KV format (`bfp4`/`hybrid` default for B=1; `bfp8` default for `--batch > 1`) |
 | `--tree-mode dynamic\|expected\|linear\|chain32` | Speculative tree policy (default `dynamic`); `--tree-budget` (default `15`) sets `7\|15\|31\|63` for `expected` or `7\|15` for `linear` |
 | `--verify-guard` / `MUSE_DFLASH_GUARD=1` | Re-verify accepted tokens serially with Plain B=1 for guaranteed greedy equivalence |
 | `--verify-guard-margin GAP` | Re-verify only tokens whose top-1/top-2 logit margin is below `GAP` |
-| `MUSE_WIDE=B` | Enable Mode B prefill (HiFi2 attention, LoFi MLP) |
-| `MUSE_DFLASH_NATIVE=1`, `MUSE_DFLASH_HEAD=bfp4` | Enable native on-device BFP4 DFlash2 drafting |
-| `MUSE_VERIFY_PACKED=1`, `MUSE_SHARE_KV=1` | Enable packed verification at `pos >= 2048` (automatic for Hybrid) and shared-prefix split-KV on eligible fast B=8/16 paths |
-| `MUSE_VERIFY_FP32=1` | Use shared-prefix FP32 verification on short BFP8 contexts (`pos` 1–128 for B=8; conditional mirror at 65–128 for B=16) |
+| `MUSE_WIDE=B\|A\|baseline` | Prefill precision mode (default `B`: HiFi2 attention, LoFi MLP; set `baseline` or `0` to opt out) |
+| `MUSE_DFLASH_NATIVE`, `MUSE_DFLASH_HEAD` | On-device DFlash2 drafting (defaults: `1` and `bfp4`; set `MUSE_DFLASH_NATIVE=0` or `MUSE_DFLASH_HEAD=bfp8\|host` to override) |
+| `MUSE_VERIFY_PACKED`, `MUSE_SHARE_KV` | Packed verification at `pos >= 2048` and shared-prefix split-KV on eligible fast B=8/16 paths (both default `1`; set `0` to opt out) |
+| `MUSE_VERIFY_FP32` | Shared-prefix FP32 verification on short BFP8 contexts (`pos` 1–128 for B=8; conditional mirror at 65–128 for B=16; default `1`, set `0` to opt out) |
 | `MUSE_NGRAM=1` | Combine host prompt N-gram lookup with DFlash2 (`expected` mode, budget 7 or 15, resident drafting, non-profiled; enables full guard unless `--verify-guard-margin` is set) |
 | `--trace-perfetto PATH --perfetto-steps N` | Record a 120-tile / 600-hart Perfetto JSON trace ([docs/PERFETTO_NOTES.md](docs/PERFETTO_NOTES.md)) |
 

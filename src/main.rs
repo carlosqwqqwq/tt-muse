@@ -35,6 +35,39 @@ fn resolve_kv(explicit: Option<&str>, batch: usize) -> (String, bool) {
     }
 }
 
+fn sibling_assistant_dir(model_dir: &std::path::Path) -> Option<PathBuf> {
+    let name = model_dir.file_name()?;
+    let mut out = name.to_os_string();
+    out.push("-assistant");
+    Some(model_dir.with_file_name(out))
+}
+
+fn resolve_assistant_dir(
+    model_dir: &std::path::Path,
+    explicit: Option<PathBuf>,
+    disabled: bool,
+    env_dir: Option<&std::ffi::OsStr>,
+    allow_auto: bool,
+) -> Option<PathBuf> {
+    if disabled {
+        return None;
+    }
+    if explicit.is_some() {
+        return explicit;
+    }
+    if !allow_auto {
+        return None;
+    }
+    if let Some(raw) = env_dir {
+        let s = raw.to_string_lossy();
+        if s.is_empty() || matches!(s.as_ref(), "0" | "none" | "off") {
+            return None;
+        }
+        return Some(PathBuf::from(raw));
+    }
+    sibling_assistant_dir(model_dir).filter(|p| p.join("config.json").is_file())
+}
+
 #[test]
 fn resolve_kv_defaults_to_hybrid_for_single_stream() {
     assert_eq!(resolve_kv(None, 1), ("bfp4".into(), true));
@@ -42,6 +75,49 @@ fn resolve_kv_defaults_to_hybrid_for_single_stream() {
     assert_eq!(resolve_kv(Some("bfp8"), 1), ("bfp8".into(), false));
     assert_eq!(resolve_kv(Some("hybrid"), 1), ("bfp4".into(), true));
     assert_eq!(resolve_kv(Some("bfp4"), 1), ("bfp4".into(), true));
+}
+
+#[test]
+fn resolve_assistant_auto_discovers_sibling_and_honors_opt_out() {
+    use std::path::Path;
+    assert_eq!(
+        sibling_assistant_dir(Path::new("/models/Muse-Glimmer-1.5-30B-NVFP4")),
+        Some(PathBuf::from("/models/Muse-Glimmer-1.5-30B-NVFP4-assistant"))
+    );
+    assert_eq!(
+        sibling_assistant_dir(Path::new("/models/Muse-Glimmer-1.5-30B-NVFP4/")),
+        Some(PathBuf::from("/models/Muse-Glimmer-1.5-30B-NVFP4-assistant"))
+    );
+    assert_eq!(
+        sibling_assistant_dir(Path::new("Muse-Glimmer-1.5-30B-NVFP4")),
+        Some(PathBuf::from("Muse-Glimmer-1.5-30B-NVFP4-assistant"))
+    );
+    let root = std::env::temp_dir().join(format!("tt_muse_ast_test_{}", std::process::id()));
+    let model = root.join("Muse-Test");
+    let ast = root.join("Muse-Test-assistant");
+    std::fs::create_dir_all(&ast).unwrap();
+    std::fs::write(ast.join("config.json"), b"{}").unwrap();
+    assert_eq!(
+        resolve_assistant_dir(&model, None, false, None, true),
+        Some(ast.clone())
+    );
+    assert_eq!(resolve_assistant_dir(&model, None, true, None, true), None);
+    assert_eq!(resolve_assistant_dir(&model, None, false, None, false), None);
+    for off in ["", "0", "none", "off"] {
+        assert_eq!(
+            resolve_assistant_dir(&model, None, false, Some(off.as_ref()), true),
+            None
+        );
+    }
+    assert_eq!(
+        resolve_assistant_dir(&model, None, false, Some("/custom/ast".as_ref()), true),
+        Some(PathBuf::from("/custom/ast"))
+    );
+    assert_eq!(
+        resolve_assistant_dir(&model, Some(PathBuf::from("/explicit")), false, None, false),
+        Some(PathBuf::from("/explicit"))
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -59,6 +135,8 @@ fn main() {
         dflash_hw::{Options, Session},
     };
     let mut opts = Options::default();
+    let mut explicit_assistant = None;
+    let mut no_assistant = false;
     let mut budget = 15;
     let mut tree_args = false;
     let mut dir = default_model_dir();
@@ -91,9 +169,10 @@ fn main() {
             "--trace-perfetto" => trace_path = Some(next().into()),
             "--perfetto-steps" => trace_steps = next().parse().expect("invalid --perfetto-steps"),
             "--assistant" => {
-                opts.dir = next().into();
+                explicit_assistant = Some(PathBuf::from(next()));
                 device = true;
             }
+            "--no-assistant" => no_assistant = true,
             "--kv-bfp4" => kv = Some("bfp4".into()),
             "--verify-guard-margin" => {
                 opts.guard_margin =
@@ -182,12 +261,19 @@ fn main() {
             "--chat" => chat = true,
             "--help" => {
                 println!(
-                    "tt-muse [--assistant DIR (experimental draft, --verify-guard for B=1 parity or --verify-guard-margin GAP for selective checks) --tree-mode linear|expected|chain32|dynamic --tree-budget 7|15|31|63 --tree-temp 0.05..2.0 --beam-width 16 --tree-calib on|off --tree-calib-log PATH] [--model DIR] [--kv bfp4|hybrid|bfp8 (default: bfp4 hybrid for single-stream, bfp8 for --batch)] [--plan-only | --cpu-ref | --device] [--serve ADDR] [--image PATH] [--reasoning-effort low|medium|high|xhigh] [--prompt TEXT] [--batch 1|2|4|8|16|32 (alias --parallel)] [--prompts P1|P2|...] [--chat] [--max-tokens N] [--greedy | --temp T] [--verify-layer0 | --parity] [--bench] [--bench-context N] [--verify-flash] [--trace-perfetto PATH --perfetto-steps N]"
+                    "tt-muse [--model DIR] [--assistant DIR | --no-assistant] [--tree-mode dynamic|expected|linear|chain32] [--tree-budget 7|15|31|63] [--tree-temp 0.05..2.0] [--beam-width 16] [--tree-calib on|off] [--tree-calib-log PATH] [--verify-guard | --verify-guard-margin GAP] [--kv bfp4|hybrid|bfp8 (default: bfp4 hybrid for single-stream, bfp8 for --batch)] [--device (default) | --cpu-ref | --plan-only | --serve ADDR] [--image PATH] [--reasoning-effort low|medium|high|xhigh] [--prompt TEXT] [--batch 1|2|4|8|16|32 (alias --parallel)] [--prompts P1|P2|...] [--chat] [--max-tokens N] [--greedy | --temp T] [--verify-layer0 | --parity] [--bench] [--bench-context N] [--verify-flash] [--trace-perfetto PATH --perfetto-steps N]"
                 );
                 return;
             }
             _ => panic!("unknown option {a}"),
         }
+    }
+    assert!(
+        !(no_assistant && explicit_assistant.is_some()),
+        "cannot combine --assistant and --no-assistant"
+    );
+    if !cpu && !plan && serve.is_none() && !verify {
+        device = true;
     }
     if matches!(opts.mode, Mode::Expected(_)) {
         opts.mode = Mode::Expected(budget);
@@ -195,7 +281,25 @@ fn main() {
         assert!(matches!(budget, 7 | 15), "linear requires budget 7 or 15");
         opts.mode = Mode::Linear(budget);
     }
-    let assistant = (!opts.dir.as_os_str().is_empty()).then_some(opts);
+    let allow_auto_assistant = (serve.is_some() || device)
+        && batch == 1
+        && !cpu
+        && !plan
+        && !verify
+        && !parity
+        && !check_flash
+        && context.is_none();
+    let assistant = resolve_assistant_dir(
+        &dir,
+        explicit_assistant,
+        no_assistant,
+        std::env::var_os("MUSE_ASSISTANT_DIR").as_deref(),
+        allow_auto_assistant,
+    )
+    .map(|path| {
+        opts.dir = path;
+        opts
+    });
     assert!(
         !tree_args || assistant.is_some(),
         "tree options require --assistant"
@@ -228,7 +332,20 @@ fn main() {
     if let Some(addr) = serve {
         assert!(batch == 1 && !cpu);
         let listener = std::net::TcpListener::bind(&addr).expect("bind failed");
-        eprintln!("Muse HTTP listening on {addr}");
+        let dflash = assistant
+            .as_ref()
+            .map(|o| {
+                format!(
+                    "{} ({})",
+                    tt_muse::dflash_hw::runtime_summary(o.mode),
+                    o.dir.display()
+                )
+            })
+            .unwrap_or_else(|| "off".into());
+        eprintln!(
+            "Muse HTTP listening on {addr} (kv={kv}, max_context={limit}, wide={}, dflash={dflash})",
+            p150a::wide_mode_name()
+        );
         server::serve(
             listener,
             server::P150 {

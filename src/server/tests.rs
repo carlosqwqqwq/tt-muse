@@ -214,6 +214,7 @@ fn start(script: impl AsRef<[u8]>, delay: bool) -> (Endpoint, Arc<AtomicUsize>) 
                         limit: 262144,
                         defaults: Default::default(),
                         level: "medium".into(),
+                        assistant: true,
                         cached: AtomicUsize::new(0),
                     },
                 )
@@ -311,7 +312,10 @@ fn routes_and_cache() {
     let (addr, _) = start("a", false);
     assert!(get(&addr, "/", "").contains("Muse"));
     get(&addr, "*", "");
-    assert_eq!(J::parse(&get(&addr, "/health", ""))["status"].s(), "ok");
+    let health = J::parse(&get(&addr, "/health", ""));
+    assert_eq!(health["status"].s(), "ok");
+    assert_eq!(health["wide_mode"].s(), crate::p150a::wide_mode_name());
+    assert_eq!(health["assistant"], J::Bool(true));
     assert_eq!(
         J::parse(&get(&addr, "/v1/models", ""))["data"].arr()[0]["id"].s(),
         MODEL
