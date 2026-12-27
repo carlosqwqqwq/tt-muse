@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-const MAX_BODY: usize = 64 * 1024 * 1024;
+const MAX_BODY: usize = 128 * 1024 * 1024;
 
 pub(super) trait Wire: Read + Write + Send {
     fn connected(&self) -> bool;

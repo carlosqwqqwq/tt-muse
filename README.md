@@ -144,7 +144,7 @@ The 262,144-token BFP8 KV pool is divided evenly across streams (`prompt_tokens 
 ## Scope and limitations
 
 - **Single model and single card:** Built specifically for Muse Glimmer 1.5 30B NVFP4 on one Blackhole P150a (x86-64 Linux).
-- **Single-frame vision** supports up to 4,096 merged tokens. The host handles preprocessing, patch embedding and initial positional encoding. The [P150a path](docs/vision.md) streams MXFP8 and NVFP4 weights into scratch for on-device expansion. It runs the 50 layers and the adapter with FP16 matrix operands and FP32 accumulation. Vision uses banks 1–7 only, leaving the native draft head on bank 0 untouched.
+- **Vision input** supports up to 4,096 merged tokens per image (multiple images per request are encoded sequentially, including multi-page / all-page PDF Vision imports in the WebUI). The host handles preprocessing, patch embedding and initial positional encoding. The [P150a path](docs/vision.md) streams MXFP8 and NVFP4 weights into scratch for on-device expansion. It runs the 50 layers and the adapter with FP16 matrix operands and FP32 accumulation. Vision uses banks 1–7 only, leaving the native draft head on bank 0 untouched.
 - **Speculative greedy parity:** Unguarded Hybrid (`bfp4`) speculative decoding matches Plain B=1 on nearly all tested positions, and `--kv bfp8` matched all tested cases above, but minor reduction-order and BF16 probability rounding differences can still flip a greedy token without serial checks. Use `--verify-guard` whenever strict single-stream greedy equivalence is required.
 - **API stability:** Version `0.1.0`; CLI flags, environment variables, and internal modules may change between releases.
 

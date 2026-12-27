@@ -68,8 +68,8 @@ pub fn serve<E: InferenceEngine>(
 ) {
     let sockets = listener.incoming().filter_map(|r| {
         let s = r.ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
-        s.set_write_timeout(Some(Duration::from_secs(30))).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
+        s.set_write_timeout(Some(Duration::from_secs(60))).ok()?;
         s.set_nodelay(true).ok()?;
 
         Some(Box::new(s) as Socket)

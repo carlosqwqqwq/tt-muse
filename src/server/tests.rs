@@ -739,9 +739,21 @@ fn webui_contains_math_table_ime_pdf_tool_and_history_support() {
     let html = get(&addr, "/", "");
     assert!(html.contains("katex"));
     assert!(html.contains("pdfjs-dist"));
+    assert!(html.contains("pdfImgRange"));
+    assert!(html.contains("data-pdf-preset=\"all\""));
     assert!(html.contains("compositionstart"));
     assert!(html.contains("compositionend"));
     assert!(html.contains("table-wrap"));
     assert!(html.contains("tool-card"));
     assert!(html.contains("indexedDB"));
+    assert!(html.contains("/^(#{1,6})\\s+(.*)$/"));
+}
+
+#[test]
+fn openai_multi_image_request_is_accepted() {
+    let (addr, _) = start("ok", false);
+    let body = r#"{"model":"muse","max_tokens":8,"messages":[{"role":"user","content":[{"type":"text","text":"compare"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/4AAQSkZJRg=="}}]}]}"#;
+    let resp = get(&addr, CHAT, body);
+    let j = J::parse(&resp);
+    assert!(!j["choices"].arr()[0]["message"]["content"].s().is_empty());
 }
