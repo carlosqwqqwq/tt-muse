@@ -21,7 +21,7 @@
   - **BFP8（`--kv bfp8`、`--batch > 1` の既定）:** 全 52 層を BFP8 で保持します。総 KV 容量は **262,144 トークン**で、並列バッチ実行時は各ストリームに均等分割されます（`prompt_tokens + max_tokens <= 262,144 / B`）。これまでの試験では、単一ストリームの貪欲法による通常デコードにより近い結果を得ています。
 - **投機デコード（DFlash2）:** `--assistant DIR` を指定すると 5 層の DFlash2 ドラフトモデルを有効化できます（`--tree-mode dynamic|expected|linear|chain32`、既定 `dynamic`）。投機デコードは貪欲法と互換のあるサンプリングかつペナルティ未設定・タップ有効時に動作し、条件を満たさない場合は通常デコードへフォールバックします。ホスト側でのプロンプトの N-gram 検索（`MUSE_NGRAM=1`）や、単一ストリーム（B=1）での再検証機能（`--verify-guard` / `--verify-guard-margin`）も利用できます。
 - **画像入力（Vision）** は HTTP サーバーと単一ストリームの `--device` モードで P150a を使用します。CLI では `--image PATH` を指定します。画像だけを CPU の FP32 実装で処理する場合は `MUSE_VISION_CPU=1`、テキスト生成も CPU で実行する場合は `--cpu-ref` を指定します。
-- **HTTP API と WebUI:** `--serve ADDR` で `POST /v1/chat/completions`・`POST /v1/completions`・`GET /v1/models` を公開します。SSE ストリーミング、`reasoning_content` 分割、`tool_calls`、画像添付、プレフィックス KV キャッシュ、および `/` の簡易 WebUI に対応しています。**注意:** 認証や TLS は内蔵していないため、ループバック（`127.0.0.1`）で待ち受けるか、認証付きリバースプロキシの背後に配置してください。
+- **HTTP API と WebUI:** `--serve ADDR` で **OpenAI 互換 API**（`POST /v1/chat/completions`・`POST /v1/completions`・`GET /v1/models`・`GET /v1/models/{id}`）と **Anthropic Messages 互換 API**（`POST /v1/messages`・`POST /v1/messages/count_tokens`）の両方を公開します。SSE ストリーミング、`reasoning_content` / `thinking` ブロック、`tool_calls` / `tool_use`、画像添付、chunked リクエストボディ、プレフィックス KV キャッシュに対応し、`/` の WebUI では Markdown テーブル・LaTeX/KaTeX 数式表示・日本語 IME 変換確定対応・カード型 Function Calling UI・ブラウザ側 PDF テキスト抽出／画像変換アップロード（`PDF.js`）・`IndexedDB` 会話履歴管理を利用できます。**注意:** 認証や TLS は内蔵していないため、ループバック（`127.0.0.1`）で待ち受けるか、認証付きリバースプロキシの背後に配置してください。
 
 ## ビルドと実行
 
@@ -45,7 +45,7 @@ cargo test --release --locked
 
 モデルディレクトリの優先順位は `--model DIR` → `MUSE_MODEL_DIR` → `./Muse-Glimmer-1.5-30B-NVFP4` です。DFlash2 のアシスタントモデルの重みは `--assistant DIR`（実機テストでは `MUSE_ASSISTANT_DIR`）で指定します。
 
-### OpenAI 互換サーバーと WebUI
+### OpenAI / Anthropic 互換サーバーと WebUI
 
 ```sh
 export MUSE_MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4
@@ -55,7 +55,7 @@ export MUSE_MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4
     --tree-mode dynamic
 ```
 
-ブラウザで `http://127.0.0.1:8080/` を開くと、温度・`top_p`・`top_k`・`reasoning_effort`・画像添付・Function Calling を試せる簡易 WebUI を利用できます。
+ブラウザで `http://127.0.0.1:8080/` を開くと、Markdown テーブル・KaTeX 数式表示・日本語 IME 対応入力・Function Calling カード・画像／PDF アップロード（ブラウザ側でのテキスト抽出＆Vision 画像変換）・会話履歴管理（検索・名前変更・Export/Import）を備えた WebUI を利用できます。同一ポートで OpenAI 互換 API（`/v1/chat/completions`, `/v1/completions`, `/v1/models`）と Anthropic Messages 互換 API（`/v1/messages`, `/v1/messages/count_tokens`）の両方に接続できます。
 
 ### CLI 実行例
 

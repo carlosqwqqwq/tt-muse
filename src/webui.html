@@ -1,266 +1,1461 @@
 <!doctype html>
-<html lang="en">
+<html lang="ja">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Muse · Glimmer 1.5</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js" crossorigin="anonymous"></script>
 <style>
-*{box-sizing:border-box} :root{color-scheme:dark;--line:#303336;--accent:#b7efce;--muted:#a6acae}
-body{margin:0;background:#111415;color:#f0f3ef;font:15px/1.55 system-ui,sans-serif}
-header,footer,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-header{padding:14px 22px;border-bottom:1px solid var(--line);background:#151819}
-#app{display:flex;flex-direction:column;height:100dvh}main{display:flex;flex:1;min-height:0}
-section{display:flex;flex:1;flex-direction:column;min-width:0}
-aside{width:335px;padding:20px;background:#191c1e;border-left:1px solid var(--line);overflow:auto}
-#thread{flex:1;overflow:auto;padding:20px}
-article,#welcome,footer,#metrics{max-width:780px;margin:auto;width:100%}
-article{padding:16px 0;overflow-wrap:anywhere}
-article div,pre{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere}
-article b,summary,h3{color:var(--accent);font-size:14px}
-.user{background:#212728;margin:12px auto;padding:14px 18px;border-radius:16px}
-.user b{color:#d2d6d6}
-details{margin:10px 0;color:var(--muted);border-left:2px solid #45574f;padding-left:14px}
-summary,button,select,input[type=range]{cursor:pointer}
-button,textarea,select,input{font:inherit;color:inherit;background:#23272a;border:1px solid #383e40;border-radius:9px;padding:8px 12px;accent-color:var(--accent);max-width:100%}
-button:hover{border-color:var(--accent)}button:disabled{opacity:.45}
-.primary{background:var(--accent);color:#163428;font-weight:650}
+*{box-sizing:border-box}
+:root{
+  color-scheme:dark;
+  --bg:#0f1213;
+  --surface:#15191b;
+  --surface2:#1c2124;
+  --surface3:#23292d;
+  --line:#2b3236;
+  --line-hi:#3d474d;
+  --text:#edf1ee;
+  --muted:#9aa3a7;
+  --accent:#7ee7b8;
+  --accent-dim:#24483a;
+  --accent-text:#0d291e;
+  --warn:#f4c97a;
+  --danger:#ff9d97;
+  --tool:#8ec5ff;
+  --tool-bg:#162230;
+  --tool-line:#29415c;
+  --radius:14px;
+  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,Consolas,monospace;
+}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:14.5px/1.65 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+#app{display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+header{
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:10px 16px;border-bottom:1px solid var(--line);background:var(--surface);z-index:20
+}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.02em;font-size:15px}
+.brand-dot{color:var(--accent)}
+#health{
+  margin-right:auto;font-size:12px;color:var(--muted);
+  border:1px solid var(--line);padding:3px 10px;border-radius:999px;
+  background:var(--surface2);font-variant-numeric:tabular-nums
+}
+#health.ok{color:var(--accent);border-color:var(--accent-dim)}
+main{display:flex;flex:1;min-height:0;position:relative}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* Buttons & inputs */
+button,textarea,select,input{
+  font:inherit;color:inherit;background:var(--surface3);
+  border:1px solid var(--line-hi);border-radius:9px;padding:7px 11px;
+  accent-color:var(--accent);max-width:100%
+}
+button{cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;transition:border-color .15s,background .15s}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.42;cursor:not-allowed}
+.btn-ghost{background:transparent;border-color:var(--line);padding:6px 10px;font-size:13px}
+.btn-sm{padding:4px 8px;font-size:12px;border-radius:7px}
+.primary{background:var(--accent);color:var(--accent-text);border-color:var(--accent);font-weight:650}
+.primary:hover:not(:disabled){filter:brightness(1.06)}
+.danger{color:var(--danger);border-color:#5b3333}
+.danger:hover:not(:disabled){border-color:var(--danger)}
 textarea{resize:vertical;width:100%;display:block}
-label{display:block;margin:13px 0;font-size:14px;color:#c3cbc9}
-aside input:not([type=checkbox]),select{display:block;width:100%;padding:5px}
-output{float:right;color:var(--accent);font-variant-numeric:tabular-nums}
-small,#metrics,#health{font-size:12px;color:var(--muted)}
-#health{margin-right:auto;border:1px solid var(--line);padding:4px 10px;border-radius:20px}
-#health.ok{color:var(--accent)}
-#tools,pre{font:13px/1.5 monospace}
-#welcome{margin:12vh auto;color:var(--muted)}h1{color:#fff;letter-spacing:-.04em;font-size:clamp(26px,4vw,42px);margin:8px 0}
-#dock{padding:0 16px 14px}footer{background:#1c2022;border:1px solid #383e40;border-radius:18px;padding:10px}
-#prompt{background:transparent;border:0;min-height:62px}
-#metrics{padding:8px 0;text-align:center}
-img{max-width:100px;max-height:100px;border-radius:10px}
-#preview button{padding:4px}#stop{color:#ffbeb9}
-#notice{color:#ffbeb9;text-align:center}
-@media(max-width:760px){aside{position:fixed;inset:0 0 0 auto;width:min(92vw,350px);box-shadow:-15px 0 100px #0009}header{padding:9px;gap:6px}button{padding:7px}#health{order:4}#thread{padding:14px}}
+summary,select,input[type=range],input[type=checkbox]{cursor:pointer}
+
+/* Left History Sidebar */
+#sidebar{
+  width:272px;flex-shrink:0;display:flex;flex-direction:column;
+  background:var(--surface);border-right:1px solid var(--line);min-height:0
+}
+#sidebar[hidden]{display:none}
+.side-top{padding:12px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.side-top input{width:100%;padding:6px 10px;font-size:13px;background:var(--surface2)}
+#chatList{flex:1;overflow:auto;padding:8px;display:flex;flex-direction:column;gap:4px}
+.chat-item{
+  display:flex;align-items:center;gap:6px;padding:8px 10px;border-radius:10px;
+  border:1px solid transparent;cursor:pointer;background:transparent;text-align:left;width:100%
+}
+.chat-item:hover{background:var(--surface2);border-color:var(--line)}
+.chat-item.active{background:var(--surface2);border-color:var(--accent-dim)}
+.chat-meta{flex:1;min-width:0}
+.chat-title{font-size:13px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.chat-sub{font-size:11px;color:var(--muted)}
+.chat-actions{display:flex;gap:2px;opacity:.45}
+.chat-item:hover .chat-actions,.chat-item.active .chat-actions{opacity:1}
+.icon-btn{background:transparent;border:0;padding:3px 5px;border-radius:6px;color:var(--muted);font-size:12px}
+.icon-btn:hover{background:var(--surface3);color:var(--text)}
+.icon-btn.del:hover{color:var(--danger)}
+.side-foot{padding:10px 12px;border-top:1px solid var(--line);display:flex;gap:6px}
+.side-foot button{flex:1;justify-content:center;font-size:12px;padding:6px}
+
+/* Center Chat Column */
+section{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}
+#thread{flex:1;overflow:auto;padding:20px 18px 28px}
+#welcome,.msg,#dock-inner{max-width:840px;margin:0 auto;width:100%}
+#welcome{margin:11vh auto;color:var(--muted);padding:0 10px}
+#welcome h1{color:#fff;letter-spacing:-.035em;font-size:clamp(26px,4vw,40px);margin:8px 0 10px;line-height:1.15}
+.welcome-chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.chip{
+  font-size:12.5px;padding:6px 12px;border-radius:999px;
+  background:var(--surface2);border:1px solid var(--line);color:var(--text);cursor:pointer
+}
+.chip:hover{border-color:var(--accent);color:var(--accent)}
+
+/* Message Bubbles */
+.msg{padding:16px 0;border-bottom:1px solid #1b2023;overflow-wrap:anywhere}
+.msg:last-child{border-bottom:0}
+.msg.user{
+  background:var(--surface2);border:1px solid var(--line);
+  margin:14px auto;padding:14px 18px;border-radius:16px
+}
+.msg-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.role-badge{font-size:12.5px;font-weight:700;letter-spacing:.02em;color:var(--accent)}
+.msg.user .role-badge{color:#d3dbda}
+.msg-tools{margin-left:auto;display:flex;gap:4px;opacity:.55}
+.msg:hover .msg-tools{opacity:1}
+.msg-metrics{display:block;margin-top:10px;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+
+/* Thinking / Reasoning block */
+details.think{
+  margin:6px 0 12px;border:1px solid var(--line);border-left:3px solid #4d6e60;
+  border-radius:10px;background:#13181a;padding:8px 12px
+}
+details.think summary{
+  font-size:12.5px;font-weight:600;color:var(--muted);user-select:none;
+  list-style:none;display:flex;align-items:center;gap:6px
+}
+details.think summary::before{content:'▸';transition:transform .15s;display:inline-block}
+details.think[open] summary::before{transform:rotate(90deg)}
+details.think .md{margin-top:8px;color:#b8c2c5;font-size:13.5px}
+
+/* Rich Markdown + Tables + Math */
+.md{line-height:1.7}
+.md > :first-child{margin-top:0}
+.md > :last-child{margin-bottom:0}
+.md p{margin:.65em 0}
+.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{margin:1.15em 0 .45em;line-height:1.3;color:#fff}
+.md h1{font-size:1.45em;border-bottom:1px solid var(--line);padding-bottom:.25em}
+.md h2{font-size:1.25em;border-bottom:1px solid var(--line);padding-bottom:.2em}
+.md h3{font-size:1.1em;color:var(--accent)}
+.md ul,.md ol{margin:.55em 0;padding-left:1.5em}
+.md li{margin:.25em 0}
+.md blockquote{
+  margin:.75em 0;padding:6px 14px;border-left:3px solid var(--accent-dim);
+  background:var(--surface2);border-radius:0 8px 8px 0;color:#c3cccf
+}
+.md hr{border:0;border-top:1px solid var(--line);margin:1.1em 0}
+.md a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.md code.inline{
+  font-family:var(--mono);font-size:.88em;background:#20272b;
+  border:1px solid #2d363b;border-radius:5px;padding:1px 5px;color:#e6f6ee
+}
+.code-block{
+  margin:.8em 0;border:1px solid var(--line);border-radius:10px;
+  overflow:hidden;background:#0c0f11
+}
+.code-head{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:5px 10px;background:#171c1f;border-bottom:1px solid var(--line);
+  font-size:11.5px;color:var(--muted);font-family:var(--mono)
+}
+.code-block pre{
+  margin:0;padding:12px 14px;overflow-x:auto;
+  font:13px/1.55 var(--mono);white-space:pre;color:#e4ece8
+}
+.table-wrap{
+  margin:.85em 0;overflow-x:auto;border:1px solid var(--line);
+  border-radius:10px;background:var(--surface)
+}
+.md table{width:100%;border-collapse:collapse;font-size:13.5px}
+.md th,.md td{padding:8px 12px;border-bottom:1px solid var(--line);border-right:1px solid #202629}
+.md th:last-child,.md td:last-child{border-right:0}
+.md tr:last-child td{border-bottom:0}
+.md thead th{background:var(--surface2);color:#fff;font-weight:650;text-align:left}
+.md tbody tr:nth-child(even){background:#131719}
+.md tbody tr:hover{background:#1b2225}
+.math-display{overflow-x:auto;padding:8px 4px;margin:.6em 0;text-align:center}
+.math-fallback{font-family:var(--mono);font-size:.9em;color:var(--warn);background:#221e14;padding:2px 6px;border-radius:5px}
+
+/* Tool Calls & Tool Results Cards */
+.tool-stack{display:flex;flex-direction:column;gap:10px;margin-top:12px}
+.tool-card{
+  border:1px solid var(--tool-line);border-radius:12px;
+  background:var(--tool-bg);overflow:hidden
+}
+.tool-head{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding:8px 12px;background:#1a2b3d;border-bottom:1px solid var(--tool-line)
+}
+.tool-badge{
+  font-family:var(--mono);font-size:12.5px;font-weight:700;
+  color:#0c1b29;background:var(--tool);padding:2px 8px;border-radius:6px
+}
+.tool-id{font-family:var(--mono);font-size:11px;color:#8ea9c4}
+.tool-status{
+  margin-left:auto;font-size:11px;font-weight:600;padding:2px 8px;
+  border-radius:999px;border:1px solid var(--tool-line);color:var(--warn)
+}
+.tool-status.done{color:var(--accent);border-color:var(--accent-dim);background:#122920}
+.tool-status.running{color:var(--tool)}
+.tool-body{padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.tool-section-label{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#8aa2ba;font-weight:650}
+.tool-code{
+  margin:0;padding:10px 12px;border-radius:8px;background:#0d1620;
+  border:1px solid #22364d;font:12.5px/1.5 var(--mono);
+  overflow-x:auto;white-space:pre-wrap;color:#dceaf7;max-height:260px
+}
+.tool-input{
+  font:12.5px/1.5 var(--mono);background:#0d1620;border-color:#2c4663;min-height:66px
+}
+.tool-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tool-result-card{
+  margin-top:8px;border:1px solid #2a473a;border-radius:10px;
+  background:#111f19;padding:8px 12px
+}
+.tool-result-card summary{font-size:12.5px;color:var(--accent);font-weight:600;display:flex;align-items:center;gap:8px}
+.tool-result-card pre{
+  margin:8px 0 0;padding:8px 10px;border-radius:7px;background:#0b1410;
+  font:12.5px/1.5 var(--mono);white-space:pre-wrap;overflow-x:auto;max-height:240px;color:#d6eee2
+}
+
+/* Attachments & Composer */
+#dock{padding:0 16px 12px}
+#notice{color:var(--danger);text-align:center;font-size:13px;min-height:18px;margin-bottom:4px}
+footer{
+  background:var(--surface2);border:1px solid var(--line-hi);
+  border-radius:18px;padding:10px 12px;display:flex;flex-direction:column;gap:8px
+}
+#preview{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#preview:empty{display:none}
+.att-chip{
+  display:inline-flex;align-items:center;gap:8px;padding:5px 8px;
+  border-radius:10px;background:var(--surface3);border:1px solid var(--line-hi);font-size:12px
+}
+.att-chip img{width:44px;height:44px;object-fit:cover;border-radius:7px}
+.att-chip .att-info{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.att-chip button{padding:2px 6px;border:0;background:transparent;color:var(--muted)}
+.att-chip button:hover{color:var(--danger)}
+.msg-attachments{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.msg-attachments img{max-width:220px;max-height:220px;border-radius:10px;border:1px solid var(--line)}
+.doc-pill{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 10px;
+  border-radius:8px;background:#1a2429;border:1px solid var(--line-hi);font-size:12px;color:#c7d8e0
+}
+#prompt{
+  background:transparent;border:0;min-height:54px;max-height:220px;
+  padding:4px 2px;outline:none;resize:none;line-height:1.55
+}
+.dock-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dock-hint{margin-right:auto;font-size:11.5px;color:var(--muted)}
+#metrics{padding:6px 0 0;text-align:center;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+
+/* Right Parameters Panel */
+aside#panel{
+  width:340px;flex-shrink:0;padding:16px 18px;background:var(--surface);
+  border-left:1px solid var(--line);overflow:auto
+}
+aside#panel[hidden]{display:none}
+aside label{display:block;margin:11px 0;font-size:13px;color:#c3cbc9}
+aside input:not([type=checkbox]),aside select{display:block;width:100%;padding:6px 8px;margin-top:4px;font-size:13px}
+aside output{float:right;color:var(--accent);font-variant-numeric:tabular-nums}
+aside h3{margin:16px 0 8px;font-size:13px;color:var(--accent);text-transform:uppercase;letter-spacing:.05em}
+#tools{font:12px/1.45 var(--mono)}
+#toolsStatus{font-size:11.5px;color:var(--muted)}
+#toolsStatus.err{color:var(--danger)}
+#toolsStatus.ok{color:var(--accent)}
+
+/* PDF Import Modal */
+dialog#pdfModal{
+  background:var(--surface);color:var(--text);border:1px solid var(--line-hi);
+  border-radius:16px;padding:18px 20px;width:min(560px,94vw);max-height:90dvh;overflow:auto;
+  box-shadow:0 24px 80px #000b
+}
+dialog#pdfModal::backdrop{background:#0009;backdrop-filter:blur(3px)}
+.pdf-grid{display:grid;grid-template-columns:150px 1fr;gap:16px;margin:12px 0;align-items:start}
+#pdfThumb{width:150px;min-height:190px;background:#0c0f11;border:1px solid var(--line);border-radius:10px;display:flex;align-items:center;justify-content:center;overflow:hidden}
+#pdfThumb canvas{max-width:100%;height:auto;display:block}
+.pdf-opts label{display:block;margin:8px 0;font-size:13px;color:#c3cbc9}
+.pdf-opts select,.pdf-opts input{width:100%;margin-top:4px;font-size:13px}
+.pdf-note{font-size:12px;color:var(--muted);margin:6px 0}
+.drop-active footer{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-dim)}
+
+@media(max-width:960px){
+  #sidebar{position:fixed;inset:49px auto 0 0;z-index:30;box-shadow:16px 0 60px #000a}
+  aside#panel{position:fixed;inset:49px 0 0 auto;z-index:30;width:min(92vw,350px);box-shadow:-16px 0 60px #000a}
+  .pdf-grid{grid-template-columns:1fr}
+  #pdfThumb{width:100%;max-height:220px}
+}
 </style>
+</head>
+<body>
 <div id="app">
-<header><strong>✳ Muse</strong><span id="health">Connecting…</span><button id="reset">New chat</button><button id="toggle">Parameters</button></header>
-<main><section>
-<div id="thread"><div id="welcome">GLIMMER 1.5 &nbsp; / &nbsp; 30B NVFP4<h1>What’s on your mind?</h1>Ask a question or enable a function in Parameters to try a tool call.</div></div>
-<div id="dock">
-<div id="notice" role="alert"></div>
-<footer>
-<div id="preview" class="row"></div>
-<textarea id="prompt" rows="2" placeholder="Message Muse…" aria-label="Message"></textarea>
-<input type="file" hidden multiple accept="image/*" id="file"><button id="attach">＋ Image</button>
-<small style="margin-right:auto">Shift + Enter for newline</small>
-<button id="stop" hidden>Stop</button><button class="primary" id="send">Send ↑</button>
-</footer>
-<div id="metrics">TTFT — · Prefill — · Decode — · Context —</div>
-</div></section>
-<aside id="panel">
-<div class="row"><strong style="margin-right:auto">Parameters</strong><button id="close">Close</button></div>
-<label>System prompt<textarea rows="3" id="system" placeholder="Optional instructions"></textarea></label>
-<label>Reasoning effort<select id="reasoning"><option>low</option><option selected>medium</option><option>high</option><option>xhigh</option></select></label>
-<div class="row" id="presets"></div>
-<div id="ranges"></div>
-<label>Max tokens<input id="max" type="number" min="1" value="1024"></label>
-<label>Seed<input id="seed" inputmode="numeric" placeholder="Random"></label>
-<label>Stop sequences<textarea rows="2" id="stops" placeholder="One per line"></textarea></label>
-<h3>Tool calling</h3>
-<label><input id="enable" type="checkbox"> Enable functions</label>
-<select id="choice" aria-label="Tool choice"><option>auto</option><option>required</option><option>none</option></select>
-<label>Tools JSON<textarea id="tools" rows="14" spellcheck="false">[{
-  "type":"function",
-  "function":{"name":"run_js","description":"Execute JavaScript code in the user's browser and return console logs and the evaluated result.","parameters":{"type":"object","properties":{"code":{"type":"string","description":"JavaScript expression or statements to evaluate"}},"required":["code"]}}
-},{
-  "type": "function",
-  "function": {
-    "name": "get_weather",
-    "description": "Get current weather",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "city": {"type":"string"}
-      },
-      "required": ["city"]
-    }
-  }
-}]</textarea></label>
-<label><input type="checkbox" autocomplete="off" id="autojs"> Auto-run run_js</label>
-<small>Only enable for trusted prompts. Runs up to five tool turns per message and sends the results to the model.</small>
-</aside></main></div>
+<header>
+  <button id="toggleSide" class="btn-ghost" title="会話履歴">☰ 履歴</button>
+  <span class="brand"><span class="brand-dot">✳</span> Muse</span>
+  <span id="health">Connecting…</span>
+  <button id="newChat" class="btn-ghost">＋ 新規チャット</button>
+  <button id="togglePanel" class="btn-ghost">⚙ パラメータ</button>
+</header>
+
+<main>
+  <nav id="sidebar" aria-label="会話履歴">
+    <div class="side-top">
+      <button id="sideNew" class="primary" style="justify-content:center">＋ 新しい会話</button>
+      <input id="searchChats" type="search" placeholder="履歴を検索…" aria-label="履歴を検索">
+    </div>
+    <div id="chatList"></div>
+    <div class="side-foot">
+      <button id="exportChats" class="btn-ghost" title="履歴をJSONで保存">Export</button>
+      <button id="importChats" class="btn-ghost" title="JSON履歴を読み込み">Import</button>
+      <input id="importFile" type="file" accept="application/json,.json" hidden>
+    </div>
+  </nav>
+
+  <section>
+    <div id="thread">
+      <div id="welcome">
+        <div style="font-size:12px;letter-spacing:.08em;color:var(--accent)">GLIMMER 1.5 &nbsp;/&nbsp; 30B NVFP4 &nbsp;·&nbsp; OPENAI &amp; ANTHROPIC API</div>
+        <h1>何をお手伝いしましょうか？</h1>
+        <div>Markdown テーブル・LaTeX 数式・Function Calling・画像 &amp; PDF（テキスト抽出／画像変換）に対応しています。</div>
+        <div class="welcome-chips">
+          <button class="chip" data-q="黒体放射のプランクの法則を LaTeX 数式と表でわかりやすく解説してください。">数式 &amp; テーブル</button>
+          <button class="chip" data-q="Rust でロックフリーな SPSC リングバッファを実装し、メモリオーダリングの理由も説明してください。">Rust コード生成</button>
+          <button class="chip" data-q="東京と大阪の天気を比較する表を作って、平均気温も計算してください。">表形式まとめ</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="dock">
+      <div id="dock-inner">
+        <div id="notice" role="alert"></div>
+        <footer>
+          <div id="preview"></div>
+          <textarea id="prompt" rows="2" placeholder="Muse にメッセージを入力…（画像や PDF のドラッグ＆ドロップ、貼り付け対応）" aria-label="メッセージ"></textarea>
+          <div class="dock-bar">
+            <input type="file" hidden multiple accept="image/*,.pdf,application/pdf" id="file">
+            <button id="attach" class="btn-ghost">＋ 画像 / PDF</button>
+            <span class="dock-hint">Enter 送信 · Shift+Enter 改行（IME 変換確定では送信されません）</span>
+            <button id="stop" class="danger" hidden>■ 停止</button>
+            <button id="send" class="primary">送信 ↑</button>
+          </div>
+        </footer>
+        <div id="metrics">TTFT — · Prefill — · Decode — · Context —</div>
+      </div>
+    </div>
+  </section>
+
+  <aside id="panel">
+    <div class="row" style="margin-bottom:6px">
+      <strong style="margin-right:auto">Parameters</strong>
+      <button id="closePanel" class="btn-sm btn-ghost">閉じる</button>
+    </div>
+    <label>System prompt<textarea rows="3" id="system" placeholder="任意のシステム指示"></textarea></label>
+    <label>Reasoning effort
+      <select id="reasoning">
+        <option value="low">low</option>
+        <option value="medium" selected>medium</option>
+        <option value="high">high</option>
+        <option value="xhigh">xhigh</option>
+      </select>
+    </label>
+    <div class="row" id="presets" style="margin:8px 0"></div>
+    <div id="ranges"></div>
+    <label>Max tokens<input id="max" type="number" min="1" value="2048"></label>
+    <label>Seed<input id="seed" inputmode="numeric" placeholder="Random"></label>
+    <label>Stop sequences<textarea rows="2" id="stops" placeholder="1行に1つ"></textarea></label>
+
+    <h3>Tool Calling</h3>
+    <label><input id="enableTools" type="checkbox"> Function Calling を有効化</label>
+    <select id="choice" aria-label="Tool choice">
+      <option value="auto">auto</option>
+      <option value="required">required</option>
+      <option value="none">none</option>
+    </select>
+    <div class="row" style="margin-top:8px">
+      <button id="fmtTools" class="btn-sm btn-ghost">JSON整形</button>
+      <button id="presetTools" class="btn-sm btn-ghost">デフォルト復元</button>
+      <span id="toolsStatus"></span>
+    </div>
+    <label>Tools JSON<textarea id="tools" rows="12" spellcheck="false"></textarea></label>
+    <label><input type="checkbox" autocomplete="off" id="autojs"> <code>run_js</code> をブラウザで自動実行</label>
+    <div style="font-size:11.5px;color:var(--muted)">信頼できるプロンプトでのみ有効化してください（最大5ターン自動返信）。</div>
+  </aside>
+</main>
+</div>
+
+<dialog id="pdfModal">
+  <div class="row" style="margin-bottom:6px">
+    <strong id="pdfTitle" style="margin-right:auto;overflow:hidden;text-overflow:ellipsis">PDF 読み込み</strong>
+    <button id="pdfCancel" class="btn-sm btn-ghost">✕</button>
+  </div>
+  <div class="pdf-grid">
+    <div id="pdfThumb"><span style="font-size:12px;color:var(--muted)">Preview…</span></div>
+    <div class="pdf-opts">
+      <label>取り込み方法
+        <select id="pdfMode">
+          <option value="text">テキスト抽出（複数ページ対応）</option>
+          <option value="image">ページを画像に変換（P150a Vision 入力）</option>
+          <option value="both">テキスト抽出 ＋ 選択ページを画像入力</option>
+        </select>
+      </label>
+      <label id="pdfRangeRow">テキスト抽出ページ範囲（例: <code>all</code> / <code>1-5</code> / <code>1,3,4</code>）
+        <input id="pdfRange" type="text" value="all">
+      </label>
+      <label id="pdfImgPageRow">画像変換するページ（1〜<span id="pdfPageCount">1</span>）
+        <input id="pdfImgPage" type="number" min="1" value="1">
+      </label>
+      <label id="pdfScaleRow">画像解像度スケール
+        <select id="pdfScale">
+          <option value="1.25">標準 (1.25x)</option>
+          <option value="1.75" selected>高精細 (1.75x)</option>
+          <option value="2.25">超高精細 (2.25x)</option>
+        </select>
+      </label>
+      <div class="pdf-note" id="pdfInfo"></div>
+    </div>
+  </div>
+  <div class="row" style="justify-content:flex-end;margin-top:10px">
+    <button id="pdfCloseBtn" class="btn-ghost">キャンセル</button>
+    <button id="pdfApplyBtn" class="primary">添付する</button>
+  </div>
+</dialog>
+
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
-function add(parent,tag,text=''){
- const el=document.createElement(tag);el.textContent=text;parent.append(el);return el
+const DEFAULT_TOOLS=[
+  {
+    type:"function",
+    function:{
+      name:"run_js",
+      description:"Execute JavaScript code in the user's browser and return console logs and the evaluated result.",
+      parameters:{type:"object",properties:{code:{type:"string",description:"JavaScript expression or statements to evaluate"}},required:["code"]}
+    }
+  },
+  {
+    type:"function",
+    function:{
+      name:"get_weather",
+      description:"Get current weather for a city",
+      parameters:{type:"object",properties:{city:{type:"string"}},required:["city"]}
+    }
+  }
+];
+$('tools').value=JSON.stringify(DEFAULT_TOOLS,null,2);
+
+/* ---------- Safe HTML + Markdown + GFM Table + KaTeX Renderer ---------- */
+function escHtml(s){
+  return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-const ranges={temperature:[0,2,.05],top_p:[0,1,.01],top_k:[0,200,1],min_p:[0,1,.01],repetition_penalty:[.5,2,.01],presence_penalty:[-2,2,.1],frequency_penalty:[-2,2,.1]};
+function renderLatex(expr,displayMode){
+  const clean=expr.trim();
+  if(window.katex&&typeof window.katex.renderToString==='function'){
+    try{
+      const html=window.katex.renderToString(clean,{displayMode,throwOnError:false,strict:false});
+      return displayMode?`<div class="math-display">${html}</div>`:html;
+    }catch{}
+  }
+  return displayMode
+    ?`<div class="math-display"><code class="math-fallback">${escHtml('$$'+clean+'$$')}</code></div>`
+    :`<code class="math-fallback">${escHtml('$'+clean+'$')}</code>`;
+}
+function renderInline(raw){
+  const tokens=[];
+  const stash=html=>{const id=`\u0000T${tokens.length}\u0000`;tokens.push(html);return id;};
+  let s=String(raw);
+  // 1. Protect inline code first so math/markdown inside backticks is untouched.
+  s=s.replace(/`([^`\n]+)`/g,(_,c)=>stash(`<code class="inline">${escHtml(c)}</code>`));
+  // 2. Display math inside paragraphs: $$...$$ and \[...\]
+  s=s.replace(/\$\$([\s\S]+?)\$\$/g,(_,e)=>stash(renderLatex(e,true)));
+  s=s.replace(/\\\[([\s\S]+?)\\\]/g,(_,e)=>stash(renderLatex(e,true)));
+  // 3. Inline math: \(...\) and $...$ (careful not to match prices like $100 or "$ 5")
+  s=s.replace(/\\\((.+?)\\\)/g,(_,e)=>stash(renderLatex(e,false)));
+  s=s.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g,(m,pre,e)=>{
+    if(/^\d[\d,.\s]*$/.test(e))return m; // pure dollar amount like $100
+    return pre+stash(renderLatex(e,false));
+  });
+  // 4. Escape remaining HTML
+  s=escHtml(s);
+  // 5. Links (strict http/https only)
+  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,(_,label,url)=>
+    stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`)
+  );
+  // 6. Bold / Italic / Strikethrough
+  s=s.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>');
+  s=s.replace(/__(.+?)__/g,'<strong>$1</strong>');
+  s=s.replace(/~~(.+?)~~/g,'<del>$1</del>');
+  s=s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g,'$1<em>$2</em>');
+  // 7. Line breaks & restore tokens
+  s=s.replace(/\n/g,'<br>');
+  return s.replace(/\u0000T(\d+)\u0000/g,(_,i)=>tokens[+i]);
+}
+function splitTableRow(line){
+  let t=line.trim();
+  if(t.startsWith('|'))t=t.slice(1);
+  if(t.endsWith('|'))t=t.slice(0,-1);
+  return t.split(/(?<!\\)\|/).map(c=>c.replace(/\\\|/g,'|').trim());
+}
+function parseAlignRow(line){
+  const cells=splitTableRow(line);
+  if(!cells.length||!cells.every(c=>/^:?-{3,}:?$/.test(c)))return null;
+  return cells.map(c=>c.startsWith(':')&&c.endsWith(':')?'center':c.endsWith(':')?'right':'left');
+}
+function renderMarkdown(src){
+  if(!src)return '';
+  const text=String(src).replace(/\r\n?/g,'\n');
+  const lines=text.split('\n');
+  const out=[];
+  let i=0;
+  while(i<lines.length){
+    const line=lines[i];
+    // Fenced code block
+    const fence=line.match(/^```([\w.+-]*)\s*$/);
+    if(fence){
+      const lang=fence[1]||'text';
+      const buf=[];i++;
+      while(i<lines.length&&!/^```\s*$/.test(lines[i])){buf.push(lines[i]);i++;}
+      if(i<lines.length)i++;
+      const codeText=buf.join('\n');
+      out.push(`<div class="code-block"><div class="code-head"><span>${escHtml(lang)}</span><button type="button" class="btn-sm btn-ghost copy-code">Copy</button></div><pre><code>${escHtml(codeText)}</code></pre></div>`);
+      continue;
+    }
+    // Multi-line display math $$ ... $$ or \[ ... \]
+    if(/^\s*\$\$\s*$/.test(line)||/^\s*\\\[\s*$/.test(line)){
+      const isDollar=line.includes('$$');
+      const endRe=isDollar?/^\s*\$\$\s*$/:/^\s*\\\]\s*$/;
+      const buf=[];i++;
+      while(i<lines.length&&!endRe.test(lines[i])){buf.push(lines[i]);i++;}
+      if(i<lines.length)i++;
+      out.push(renderLatex(buf.join('\n'),true));
+      continue;
+    }
+    if(/^\s*\$\$(.+)\$\$\s*$/.test(line)){
+      const m=line.match(/^\s*\$\$(.+)\$\$\s*$/);
+      out.push(renderLatex(m[1],true));i++;continue;
+    }
+    if(/^\s*\\\[(.+)\\\]\s*$/.test(line)){
+      const m=line.match(/^\s*\\\[(.+)\\\]\s*$/);
+      out.push(renderLatex(m[1],true));i++;continue;
+    }
+    // Blank line
+    if(!line.trim()){i++;continue;}
+    // Heading
+    const h=line.match(/^(#{1,6})\s+(.+)$/);
+    if(h){
+      const lvl=h[1].length;
+      out.push(`<h${lvl}>${renderInline(h[2])}</h${lvl}>`);
+      i++;continue;
+    }
+    // Horizontal rule
+    if(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)){
+      out.push('<hr>');i++;continue;
+    }
+    // GFM Table
+    if(line.includes('|')&&i+1<lines.length){
+      const aligns=parseAlignRow(lines[i+1]);
+      if(aligns){
+        const head=splitTableRow(line);
+        i+=2;
+        const bodyRows=[];
+        while(i<lines.length&&lines[i].includes('|')&&lines[i].trim()){
+          bodyRows.push(splitTableRow(lines[i]));i++;
+        }
+        const ths=aligns.map((al,idx)=>`<th style="text-align:${al}">${renderInline(head[idx]??'')}</th>`).join('');
+        const trs=bodyRows.map(r=>'<tr>'+aligns.map((al,idx)=>`<td style="text-align:${al}">${renderInline(r[idx]??'')}</td>`).join('')+'</tr>').join('');
+        out.push(`<div class="table-wrap"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+        continue;
+      }
+    }
+    // Blockquote
+    if(/^\s*>\s?/.test(line)){
+      const bq=[];
+      while(i<lines.length&&/^\s*>\s?/.test(lines[i])){bq.push(lines[i].replace(/^\s*>\s?/,''));i++;}
+      out.push(`<blockquote>${renderMarkdown(bq.join('\n'))}</blockquote>`);
+      continue;
+    }
+    // Lists
+    const ul=line.match(/^(\s*)[-*+]\s+(.+)$/);
+    const ol=line.match(/^(\s*)\d+[.)]\s+(.+)$/);
+    if(ul||ol){
+      const tag=ul?'ul':'ol';
+      const re=ul?/^(\s*)[-*+]\s+(.+)$/:/^(\s*)\d+[.)]\s+(.+)$/;
+      const items=[];
+      while(i<lines.length&&re.test(lines[i])){
+        items.push(`<li>${renderInline(lines[i].match(re)[2])}</li>`);
+        i++;
+      }
+      out.push(`<${tag}>${items.join('')}</${tag}>`);
+      continue;
+    }
+    // Paragraph
+    const p=[];
+    while(
+      i<lines.length&&lines[i].trim()&&
+      !/^```/.test(lines[i])&&
+      !/^#{1,6}\s/.test(lines[i])&&
+      !/^\s*>\s?/.test(lines[i])&&
+      !/^\s*\$\$\s*$/.test(lines[i])&&
+      !/^\s*\\\[\s*$/.test(lines[i])&&
+      !/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i])&&
+      !(lines[i].includes('|')&&i+1<lines.length&&parseAlignRow(lines[i+1]))
+    ){
+      p.push(lines[i]);i++;
+    }
+    out.push(`<p>${renderInline(p.join('\n'))}</p>`);
+  }
+  return out.join('\n');
+}
+function attachCopyHandlers(root){
+  root.querySelectorAll('.copy-code').forEach(btn=>{
+    if(btn.dataset.bound)return;
+    btn.dataset.bound='1';
+    btn.onclick=async()=>{
+      const code=btn.closest('.code-block')?.querySelector('code')?.textContent||'';
+      try{await navigator.clipboard.writeText(code);btn.textContent='Copied!';setTimeout(()=>btn.textContent='Copy',1200);}catch{}
+    };
+  });
+}
+
+/* ---------- IndexedDB Conversation History Store ---------- */
+const DB_NAME='tt_muse_webui_v1',STORE='chats';
+let dbPromise=null;
+function openDb(){
+  if(dbPromise)return dbPromise;
+  dbPromise=new Promise((resolve)=>{
+    if(!window.indexedDB){resolve(null);return;}
+    const req=indexedDB.open(DB_NAME,1);
+    req.onupgradeneeded=()=>{
+      const db=req.result;
+      if(!db.objectStoreNames.contains(STORE))db.createObjectStore(STORE,{keyPath:'id'});
+    };
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>resolve(null);
+  });
+  return dbPromise;
+}
+async function dbGetAll(){
+  const db=await openDb();
+  if(!db){try{return JSON.parse(localStorage.getItem(DB_NAME)||'[]');}catch{return [];}}
+  return new Promise(res=>{
+    const tx=db.transaction(STORE,'readonly');
+    const req=tx.objectStore(STORE).getAll();
+    req.onsuccess=()=>res(req.result||[]);
+    req.onerror=()=>res([]);
+  });
+}
+async function dbPut(chat){
+  const db=await openDb();
+  if(!db){
+    const list=await dbGetAll();
+    const idx=list.findIndex(c=>c.id===chat.id);
+    if(idx>=0)list[idx]=chat;else list.push(chat);
+    try{localStorage.setItem(DB_NAME,JSON.stringify(list));}catch{}
+    return;
+  }
+  return new Promise(res=>{
+    const tx=db.transaction(STORE,'readwrite');
+    tx.objectStore(STORE).put(chat);
+    tx.oncomplete=()=>res();tx.onerror=()=>res();
+  });
+}
+async function dbDelete(id){
+  const db=await openDb();
+  if(!db){
+    const list=(await dbGetAll()).filter(c=>c.id!==id);
+    try{localStorage.setItem(DB_NAME,JSON.stringify(list));}catch{}
+    return;
+  }
+  return new Promise(res=>{
+    const tx=db.transaction(STORE,'readwrite');
+    tx.objectStore(STORE).delete(id);
+    tx.oncomplete=()=>res();tx.onerror=()=>res();
+  });
+}
+
+/* ---------- Parameters UI ---------- */
+const ranges={
+  temperature:[0,2,.05],top_p:[0,1,.01],top_k:[0,200,1],min_p:[0,1,.01],
+  repetition_penalty:[.5,2,.01],presence_penalty:[-2,2,.1],frequency_penalty:[-2,2,.1]
+};
 for(const [key,[min,max,step]] of Object.entries(ranges)){
- const label=add($('ranges'),'label',key.replaceAll('_',' ')),val=add(label,'output'),input=add(label,'input');
- Object.assign(input,{id:key,type:'range',min,max,step});input.oninput=()=>val.value=input.value
+  const label=document.createElement('label');
+  label.textContent=key.replaceAll('_',' ');
+  const out=document.createElement('output');
+  const inp=document.createElement('input');
+  Object.assign(inp,{id:key,type:'range',min,max,step});
+  inp.oninput=()=>out.value=inp.value;
+  label.append(out,inp);
+  $('ranges').append(label);
 }
 for(const [name,values] of Object.entries({Greedy:[0,1,0,0,1,0,0],Balanced:[.7,.95,40,0,1,0,0],Creative:[1.1,.98,80,.03,1.05,.1,0]})){
- add($('presets'),'button',name).onclick=()=>Object.keys(ranges).forEach((k,i)=>{$(k).value=values[i];$(k).oninput()})
+  const b=document.createElement('button');
+  b.className='btn-sm btn-ghost';b.textContent=name;
+  b.onclick=()=>Object.keys(ranges).forEach((k,i)=>{$(k).value=values[i];$(k).oninput();});
+  $('presets').append(b);
 }
 $('presets').children[1].click();
-$('panel').hidden=innerWidth<=760;
-$('toggle').onclick=()=>$('panel').hidden=!$('panel').hidden;
-$('close').onclick=()=>$('panel').hidden=true;
-let historyList=[],images=[],controller,pending=false,capacity='—';
-async function health(){
- try{const h=await (await fetch('/health')).json();capacity=h.max_context;
- $('health').textContent='● Online · '+h.kv_mode+' · '+capacity/1024+'K';$('health').className='ok'}
- catch{$('health').textContent='Offline';$('health').className=''}
+function validateTools(){
+  try{
+    const parsed=JSON.parse($('tools').value);
+    if(!Array.isArray(parsed))throw Error('配列である必要があります');
+    $('toolsStatus').textContent=`✓ ${parsed.length} tools`;
+    $('toolsStatus').className='ok';
+    return parsed;
+  }catch(e){
+    $('toolsStatus').textContent='✕ '+e.message;
+    $('toolsStatus').className='err';
+    return null;
+  }
 }
-health();setInterval(health,15000);
-function preview(){
- $('preview').replaceChildren();
- images.forEach((src,i)=>{const b=add($('preview'),'button','× ');add(b,'img').src=src;b.onclick=()=>{images.splice(i,1);preview()}})
+$('tools').oninput=validateTools;
+$('fmtTools').onclick=()=>{const p=validateTools();if(p)$('tools').value=JSON.stringify(p,null,2);};
+$('presetTools').onclick=()=>{$('tools').value=JSON.stringify(DEFAULT_TOOLS,null,2);validateTools();};
+validateTools();
+
+$('panel').hidden=innerWidth<=1100;
+$('sidebar').hidden=innerWidth<=960;
+$('togglePanel').onclick=()=>$('panel').hidden=!$('panel').hidden;
+$('closePanel').onclick=()=>$('panel').hidden=true;
+$('toggleSide').onclick=()=>$('sidebar').hidden=!$('sidebar').hidden;
+
+/* ---------- App State ---------- */
+let chats=[],currentChat=null,pendingImages=[],pendingDocs=[],controller=null,pendingTool=false,capacity='—',autoTurns=0;
+
+function makeChat(){
+  return {
+    id:'chat_'+Date.now()+'_'+Math.random().toString(36).slice(2,8),
+    title:'新しい会話',
+    createdAt:Date.now(),
+    updatedAt:Date.now(),
+    system:$('system').value||'',
+    messages:[]
+  };
 }
-function attach(files){
- for(const f of files)if(f.type.startsWith('image/')){
- const r=new FileReader();r.onload=()=>{images.push(r.result);preview()};r.readAsDataURL(f)}
+function autoTitle(text){
+  const clean=text.replace(/\s+/g,' ').trim();
+  if(!clean)return '画像 / PDF の会話';
+  return clean.length>28?clean.slice(0,28)+'…':clean;
+}
+function fmtTime(ts){
+  const d=new Date(ts);
+  return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+}
+async function saveCurrentChat(){
+  if(!currentChat)return;
+  currentChat.updatedAt=Date.now();
+  currentChat.system=$('system').value||'';
+  if(!chats.some(c=>c.id===currentChat.id))chats.unshift(currentChat);
+  await dbPut(currentChat);
+  renderChatList();
+}
+function renderChatList(){
+  const q=($('searchChats').value||'').toLowerCase().trim();
+  const sorted=[...chats].sort((a,b)=>b.updatedAt-a.updatedAt).filter(c=>{
+    if(!q)return true;
+    if(c.title.toLowerCase().includes(q))return true;
+    return c.messages.some(m=>typeof m.content==='string'&&m.content.toLowerCase().includes(q));
+  });
+  $('chatList').replaceChildren();
+  if(!sorted.length){
+    const empty=document.createElement('div');
+    empty.style.cssText='padding:18px 10px;text-align:center;font-size:12px;color:var(--muted)';
+    empty.textContent=q?'一致する履歴がありません':'会話履歴はまだありません';
+    $('chatList').append(empty);
+    return;
+  }
+  for(const c of sorted){
+    const item=document.createElement('div');
+    item.className='chat-item'+(currentChat&&c.id===currentChat.id?' active':'');
+    const meta=document.createElement('div');meta.className='chat-meta';
+    const title=document.createElement('div');title.className='chat-title';title.textContent=c.title;
+    const sub=document.createElement('div');sub.className='chat-sub';
+    sub.textContent=`${fmtTime(c.updatedAt)} · ${c.messages.length} msgs`;
+    meta.append(title,sub);
+    const acts=document.createElement('div');acts.className='chat-actions';
+    const ren=document.createElement('button');ren.className='icon-btn';ren.title='名前変更';ren.textContent='✎';
+    ren.onclick=async e=>{
+      e.stopPropagation();
+      const next=prompt('会話タイトル',c.title);
+      if(next&&next.trim()){c.title=next.trim();await dbPut(c);renderChatList();}
+    };
+    const del=document.createElement('button');del.className='icon-btn del';del.title='削除';del.textContent='×';
+    del.onclick=async e=>{
+      e.stopPropagation();
+      if(controller&&currentChat?.id===c.id)return;
+      chats=chats.filter(x=>x.id!==c.id);
+      await dbDelete(c.id);
+      if(currentChat?.id===c.id){startNewChat();}else{renderChatList();}
+    };
+    acts.append(ren,del);
+    item.append(meta,acts);
+    item.onclick=()=>{if(!controller)loadChat(c);};
+    $('chatList').append(item);
+  }
+}
+$('searchChats').oninput=renderChatList;
+
+function startNewChat(){
+  if(controller)return;
+  currentChat=makeChat();
+  pendingImages=[];pendingDocs=[];pendingTool=false;
+  renderPreview();updateControls();
+  $('thread').querySelectorAll('.msg').forEach(el=>el.remove());
+  $('welcome').hidden=false;
+  $('metrics').textContent='TTFT — · Prefill — · Decode — · Context —';
+  $('notice').textContent='';
+  $('prompt').value='';
+  renderChatList();
+}
+function loadChat(chat){
+  currentChat=chat;
+  $('system').value=chat.system||'';
+  pendingImages=[];pendingDocs=[];pendingTool=false;
+  renderPreview();updateControls();
+  $('thread').querySelectorAll('.msg').forEach(el=>el.remove());
+  $('notice').textContent='';
+  $('welcome').hidden=chat.messages.length>0;
+  // Map tool_call_id -> tool result content for clean display under each assistant turn
+  const toolResults=new Map();
+  for(const m of chat.messages){
+    if(m.role==='tool')toolResults.set(m.tool_call_id,m);
+  }
+  for(const m of chat.messages){
+    if(m.role==='user'){
+      renderUserBubble(m);
+    }else if(m.role==='assistant'){
+      const a=createAssistantBubble();
+      if(m.reasoning_content){
+        a.think.hidden=false;
+        a.trace.innerHTML=renderMarkdown(m.reasoning_content);
+        attachCopyHandlers(a.trace);
+      }
+      if(m.content){
+        a.answer.innerHTML=renderMarkdown(m.content);
+        attachCopyHandlers(a.answer);
+      }
+      a.copyBtn.onclick=async()=>{
+        try{await navigator.clipboard.writeText(m.content||'');a.copyBtn.textContent='Copied!';setTimeout(()=>a.copyBtn.textContent='Copy',1200);}catch{}
+      };
+      if(m.tool_calls?.length){
+        const resolved=m.tool_calls.every(tc=>toolResults.has(tc.id));
+        if(resolved){
+          renderCompletedTools(a.root,m.tool_calls,toolResults);
+        }else{
+          renderInteractiveTools(a.root,m.tool_calls,false);
+        }
+      }
+      if(m.metrics){
+        const sm=document.createElement('small');sm.className='msg-metrics';sm.textContent=m.metrics;a.root.append(sm);
+      }
+    }
+  }
+  renderChatList();
+  scrollEnd();
+}
+
+$('newChat').onclick=startNewChat;
+$('sideNew').onclick=startNewChat;
+$('exportChats').onclick=()=>{
+  const blob=new Blob([JSON.stringify(chats,null,2)],{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+  a.download=`tt-muse-chats-${new Date().toISOString().slice(0,10)}.json`;a.click();
+  URL.revokeObjectURL(a.href);
+};
+$('importChats').onclick=()=>$('importFile').click();
+$('importFile').onchange=async e=>{
+  const f=e.target.files?.[0];e.target.value='';if(!f)return;
+  try{
+    const arr=JSON.parse(await f.text());
+    if(!Array.isArray(arr))throw Error('JSON配列ではありません');
+    for(const c of arr){
+      if(c&&c.id&&Array.isArray(c.messages)){
+        await dbPut(c);
+        const i=chats.findIndex(x=>x.id===c.id);
+        if(i>=0)chats[i]=c;else chats.push(c);
+      }
+    }
+    renderChatList();
+    $('notice').textContent='';
+  }catch(err){$('notice').textContent='インポート失敗: '+err.message;}
+};
+
+/* ---------- Health Check ---------- */
+async function checkHealth(){
+  try{
+    const h=await (await fetch('/health')).json();
+    capacity=h.max_context;
+    const apis=(h.apis||['openai']).join('+');
+    $('health').textContent=`● Online · ${h.kv_mode} · ${Math.round(capacity/1024)}K · ${apis}`;
+    $('health').className='ok';
+  }catch{
+    $('health').textContent='● Offline';$('health').className='';
+  }
+}
+checkHealth();setInterval(checkHealth,15000);
+
+/* ---------- Attachments: Images + PDF (PDF.js in Browser) ---------- */
+let pdfjsLibPromise=null;
+async function loadPdfJs(){
+  if(!pdfjsLibPromise){
+    pdfjsLibPromise=(async()=>{
+      const mod=await import('https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs');
+      mod.GlobalWorkerOptions.workerSrc='https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';
+      return mod;
+    })();
+  }
+  return pdfjsLibPromise;
+}
+
+let activePdf=null;
+function parsePageRange(spec,total){
+  const t=(spec||'all').trim().toLowerCase();
+  if(!t||t==='all')return Array.from({length:total},(_,i)=>i+1);
+  const set=new Set();
+  for(const part of t.split(',')){
+    const p=part.trim();if(!p)continue;
+    const m=p.match(/^(\d+)\s*-\s*(\d+)$/);
+    if(m){
+      const a=Math.max(1,Math.min(total,+m[1])),b=Math.max(1,Math.min(total,+m[2]));
+      for(let k=Math.min(a,b);k<=Math.max(a,b);k++)set.add(k);
+    }else if(/^\d+$/.test(p)){
+      const k=+p;if(k>=1&&k<=total)set.add(k);
+    }
+  }
+  return [...set].sort((a,b)=>a-b);
+}
+async function renderPdfPageToCanvas(pdf,pageNum,scale,maxSide=1536){
+  const page=await pdf.getPage(pageNum);
+  let vp=page.getViewport({scale});
+  const largest=Math.max(vp.width,vp.height);
+  if(largest>maxSide)vp=page.getViewport({scale:scale*(maxSide/largest)});
+  const canvas=document.createElement('canvas');
+  canvas.width=Math.round(vp.width);canvas.height=Math.round(vp.height);
+  const ctx=canvas.getContext('2d');
+  ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);
+  await page.render({canvasContext:ctx,viewport:vp}).promise;
+  return canvas;
+}
+async function updatePdfThumb(){
+  if(!activePdf)return;
+  const p=Math.max(1,Math.min(activePdf.doc.numPages,+$('pdfImgPage').value||1));
+  $('pdfImgPage').value=p;
+  try{
+    const canvas=await renderPdfPageToCanvas(activePdf.doc,p,0.5,320);
+    $('pdfThumb').replaceChildren(canvas);
+  }catch{}
+}
+function syncPdfRows(){
+  const mode=$('pdfMode').value;
+  $('pdfRangeRow').hidden=mode==='image';
+  $('pdfImgPageRow').hidden=mode==='text';
+  $('pdfScaleRow').hidden=mode==='text';
+  if(activePdf){
+    $('pdfInfo').textContent=mode==='text'
+      ?`全 ${activePdf.doc.numPages} ページからテキストを抽出して添付します。`
+      :mode==='image'
+      ?`指定ページを PNG 画像へ変換し、P150a Vision で直接読み取ります（単一フレーム対応）。`
+      :`選択範囲のテキスト抽出に加え、指定 1 ページを PNG 画像として同時入力します。`;
+  }
+}
+$('pdfMode').onchange=syncPdfRows;
+$('pdfImgPage').onchange=updatePdfThumb;
+$('pdfCancel').onclick=()=>$('pdfModal').close();
+$('pdfCloseBtn').onclick=()=>$('pdfModal').close();
+$('pdfApplyBtn').onclick=async()=>{
+  if(!activePdf)return;
+  $('pdfApplyBtn').disabled=true;
+  $('pdfApplyBtn').textContent='処理中…';
+  try{
+    const {doc,name}=activePdf;
+    const mode=$('pdfMode').value;
+    if(mode==='text'||mode==='both'){
+      const pages=parsePageRange($('pdfRange').value,doc.numPages);
+      if(!pages.length)throw Error('有効なページ範囲を指定してください');
+      const parts=[];
+      for(const pn of pages){
+        const page=await doc.getPage(pn);
+        const tc=await page.getTextContent();
+        const text=tc.items.map(it=>it.str+(it.hasEOL?'\n':' ')).join('').replace(/[ \t]+\n/g,'\n').trim();
+        parts.push(`--- Page ${pn} ---\n${text}`);
+      }
+      const joined=parts.join('\n\n');
+      pendingDocs.push({name,pages:pages.length,chars:joined.length,text:joined});
+    }
+    if(mode==='image'||mode==='both'){
+      const pn=Math.max(1,Math.min(doc.numPages,+$('pdfImgPage').value||1));
+      const scale=parseFloat($('pdfScale').value)||1.75;
+      const canvas=await renderPdfPageToCanvas(doc,pn,scale,1536);
+      const dataUrl=canvas.toDataURL('image/png');
+      pendingImages=[{url:dataUrl,label:`${name} p.${pn}`}];
+    }
+    renderPreview();
+    $('pdfModal').close();
+  }catch(err){
+    $('notice').textContent='PDF 処理エラー: '+err.message;
+  }finally{
+    $('pdfApplyBtn').disabled=false;
+    $('pdfApplyBtn').textContent='添付する';
+  }
+};
+async function openPdfFile(file){
+  $('notice').textContent='PDF を解析中…';
+  try{
+    const pdfjs=await loadPdfJs();
+    const buf=await file.arrayBuffer();
+    const doc=await pdfjs.getDocument({data:buf}).promise;
+    activePdf={doc,name:file.name};
+    $('pdfTitle').textContent=`📄 ${file.name} (${doc.numPages} ページ)`;
+    $('pdfPageCount').textContent=String(doc.numPages);
+    $('pdfImgPage').max=String(doc.numPages);
+    $('pdfImgPage').value='1';
+    $('pdfRange').value=doc.numPages<=20?'all':'1-20';
+    $('pdfMode').value='text';
+    syncPdfRows();
+    $('notice').textContent='';
+    $('pdfModal').showModal();
+    await updatePdfThumb();
+  }catch(err){
+    $('notice').textContent='PDF 読み込み失敗（オフライン環境では CDN から PDF.js を取得できません）: '+err.message;
+  }
+}
+
+function renderPreview(){
+  $('preview').replaceChildren();
+  pendingImages.forEach((img,i)=>{
+    const chip=document.createElement('div');chip.className='att-chip';
+    const im=document.createElement('img');im.src=img.url;im.alt=img.label||'image';
+    const info=document.createElement('span');info.className='att-info';info.textContent=img.label||'Image';
+    const rm=document.createElement('button');rm.textContent='✕';rm.title='削除';
+    rm.onclick=()=>{pendingImages.splice(i,1);renderPreview();};
+    chip.append(im,info,rm);$('preview').append(chip);
+  });
+  pendingDocs.forEach((d,i)=>{
+    const chip=document.createElement('div');chip.className='att-chip';
+    const info=document.createElement('span');info.className='att-info';
+    info.textContent=`📄 ${d.name} (${d.pages}p · ${d.chars.toLocaleString()}字)`;
+    const rm=document.createElement('button');rm.textContent='✕';rm.title='削除';
+    rm.onclick=()=>{pendingDocs.splice(i,1);renderPreview();};
+    chip.append(info,rm);$('preview').append(chip);
+  });
+}
+function attachFiles(files){
+  for(const f of files){
+    if(f.type==='application/pdf'||f.name.toLowerCase().endsWith('.pdf')){
+      openPdfFile(f);
+    }else if(f.type.startsWith('image/')){
+      const r=new FileReader();
+      r.onload=()=>{pendingImages=[{url:r.result,label:f.name||'Image'}];renderPreview();};
+      r.readAsDataURL(f);
+    }
+  }
 }
 $('attach').onclick=()=>$('file').click();
-$('file').onchange=e=>{attach(e.target.files);e.target.value=''};
-document.ondragover=e=>e.preventDefault();
-document.ondrop=e=>{e.preventDefault();attach(e.dataTransfer.files)};
-const scrollEnd=()=>$('thread').scrollTop=$('thread').scrollHeight;
-function bubble(title,user=false){
- $('welcome').hidden=true;const a=add($('thread'),'article');if(user)a.className='user';add(a,'b',title);return a
-}
-function controls(){
- $('send').disabled=!!controller||pending;$('stop').hidden=!controller;$('reset').disabled=!!controller
-}
-$('reset').onclick=()=>{
- historyList=[];images=[];pending=false;preview();controls();
- document.querySelectorAll('article').forEach(a=>a.remove());$('welcome').hidden=false;
- $('metrics').textContent='';$('notice').textContent='';$('prompt').value=''
+$('file').onchange=e=>{attachFiles(e.target.files);e.target.value='';};
+document.ondragover=e=>{e.preventDefault();document.body.classList.add('drop-active');};
+document.ondragleave=e=>{if(e.relatedTarget===null)document.body.classList.remove('drop-active');};
+document.ondrop=e=>{e.preventDefault();document.body.classList.remove('drop-active');attachFiles(e.dataTransfer.files);};
+$('prompt').onpaste=e=>{
+  const files=[...(e.clipboardData?.items||[])].filter(it=>it.kind==='file').map(it=>it.getAsFile()).filter(Boolean);
+  if(files.length){e.preventDefault();attachFiles(files);}
 };
-$('stop').onclick=()=>controller?.abort();
-$('prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click()}};
-$('send').onclick=()=>generate(true);
-let autoTurns=0;
-function evaluateInBrowser(code){
- // A fresh opaque origin and a disposable worker isolate each invocation.
- function evaluate({data:code}){
-  const logs=[];
-  const show=x=>typeof x==='string'?x:JSON.stringify(x,(_,v)=>typeof v==='bigint'?String(v):v)??String(x);
-  const console={log:(...args)=>{logs.push(args.map(show).join(' '))}};
-  try{
-   let fn;
-   try{fn=Function('console','"use strict";return (\n'+code.replace(/;\s*$/,'')+'\n)')}
-   catch{fn=Function('console','"use strict";\n'+code)}
-   logs.push('Result: '+show(fn(console)))
-  }catch(e){logs.push('Error: '+String(e))}
-  postMessage(logs.join('\n').slice(0,16000))
- }
- return new Promise(resolve=>{
-  const frame=document.createElement('iframe');
-  frame.hidden=true;frame.setAttribute('sandbox','allow-scripts');
-  const finish=value=>{
-   clearTimeout(timer);window.removeEventListener('message',receive);frame.remove();resolve(value)
-  };
-  const receive=e=>{if(e.source===frame.contentWindow&&typeof e.data==='string')finish(e.data.slice(0,16000))};
-  const timer=setTimeout(()=>finish('Error: execution timed out'),3500);
-  window.addEventListener('message',receive);
-  frame.srcdoc=`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src blob:">
-   <script>
-    const worker=new Worker(URL.createObjectURL(new Blob([${JSON.stringify("onmessage="+evaluate.toString())}],{type:'text/javascript'})));
-    function done(s){worker.terminate();parent.postMessage(s,'*')}
-    worker.onmessage=e=>done(String(e.data));worker.onerror=()=>done('Error: worker failed');
-    setTimeout(()=>done('Error: execution timed out'),3000);
-    onmessage=e=>{if(e.source===parent)worker.postMessage(e.data)}
-   <\/script>`;
-  frame.onload=()=>frame.contentWindow?.postMessage(code,'*');
-  document.body.append(frame)
- })
-}
-function toolForm(a,calls){
- pending=true;
- const buttons=[],runners=[];
- const inputs=calls.map(c=>{
-  const f=c.function;
-  let code;
-  if(f.name==='run_js'){try{code=JSON.parse(f.arguments).code}catch{}}
-  add(a,'strong',f.name);add(a,'pre',typeof code==='string'?code:f.arguments);
-  const t=add(a,'textarea');t.placeholder='Result for '+f.name;
-  if(typeof code==='string'){
-   const run=add(a,'button','Run JS in Browser & Reply');
-   buttons.push(run);
-   const execute=async()=>{
-    run.disabled=true;
-    t.value=await evaluateInBrowser(code);
-    run.disabled=false
-   };
-   runners.push(execute);
-   run.onclick=async()=>{await execute();submit.click()}
+
+/* ---------- Japanese IME-Safe Enter Handling ---------- */
+let imeComposing=false,imeEndAt=0;
+const promptEl=$('prompt');
+promptEl.addEventListener('compositionstart',()=>{imeComposing=true;});
+promptEl.addEventListener('compositionend',()=>{imeComposing=false;imeEndAt=performance.now();});
+promptEl.addEventListener('keydown',e=>{
+  // Guard all browsers (Chrome/Firefox/Safari on Linux/macOS/Windows) against IME confirm Enter.
+  if(e.isComposing||e.keyCode===229||imeComposing||(performance.now()-imeEndAt<80))return;
+  if(e.key==='Enter'&&!e.shiftKey){
+    e.preventDefault();
+    if(!$('send').disabled)$('send').click();
   }
-  return t
- });
- const submit=add(a,'button','Send Tool Result');
- submit.onclick=()=>{
-  if(!submit.isConnected||buttons.some(b=>b.disabled)||inputs.some(t=>!t.value.trim()))return;
-  calls.forEach((c,i)=>historyList.push({role:'tool',tool_call_id:c.id,name:c.function.name,content:inputs[i].value}));
-  inputs.forEach(t=>t.disabled=true);buttons.forEach(b=>b.remove());submit.remove();pending=false;generate(false)
- };
- if($('autojs').checked&&autoTurns<5&&runners.length===calls.length){
-  autoTurns++;
-  Promise.all(runners.map(run=>run())).then(()=>submit.click())
- }
+});
+promptEl.addEventListener('input',()=>{
+  promptEl.style.height='auto';
+  promptEl.style.height=Math.min(220,Math.max(54,promptEl.scrollHeight))+'px';
+});
+
+/* ---------- Message Rendering & Tool Cards ---------- */
+const scrollEnd=()=>{$('thread').scrollTop=$('thread').scrollHeight;};
+function updateControls(){
+  $('send').disabled=!!controller||pendingTool;
+  $('stop').hidden=!controller;
+  $('newChat').disabled=!!controller;
+  $('sideNew').disabled=!!controller;
 }
-async function generate(user){
- if(controller)return;
- if(user)autoTurns=0;
- $('notice').textContent='';
- let a,answer;
- try{
- const body={model:'muse-glimmer-1.5-30b-nvfp4',stream:true,stream_options:{include_timings:true},max_tokens:+$('max').value,reasoning_effort:$('reasoning').value,stop:$('stops').value.split('\n').filter(Boolean)};
- for(const k in ranges)body[k]=+$(k).value;
- if($('seed').value)body.seed=$('seed').value;
- if($('enable').checked){body.tools=JSON.parse($('tools').value);body.tool_choice=$('choice').value}
- if(user){
- const text=$('prompt').value;if(!text.trim()&&!images.length)return;
- const u=bubble('You',true);add(u,'div',text);for(const src of images)add(u,'img').src=src;
- const content=images.length?[{type:'text',text},...images.map(url=>({type:'image_url',image_url:{url}}))]:text;
- historyList.push({role:'user',content});$('prompt').value='';images=[];preview()
- }
- body.messages=$('system').value?[{role:'system',content:$('system').value},...historyList]:historyList;
- controller=new AbortController();controls();
- $('metrics').textContent='Waiting for first token…';scrollEnd();
- const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller.signal});
- if(!res.ok)throw Error((await res.json()).error.message);
- a=bubble('Muse');const thinking=add(a,'details');thinking.hidden=true;add(thinking,'summary','Thinking / Reasoning');
- const trace=add(thinking,'div');answer=add(a,'div');
- const calls=[],reader=res.body.pipeThrough(new TextDecoderStream()).getReader();
- let buffer='',done=false;
- while(!done){
- const part=await reader.read();if(part.done)throw Error('Stream interrupted');
- buffer+=part.value;const frames=buffer.split('\n\n');buffer=frames.pop();
- for(const frame of frames){
- const data=frame.slice(6);if(data==='[DONE]'){done=true;break}
- const j=JSON.parse(data),d=j.choices[0].delta;
- if(d.reasoning_content){thinking.hidden=false;trace.append(d.reasoning_content)}
- if(d.content)answer.append(d.content);
- for(const {index,...call} of d.tool_calls||[])calls[index]=call;
- if(j.timings){
- const t=j.timings;
- const tree=t.tree_mode && t.tree_mode!=='off'?' · Tree '+t.tree_mode+' · '+t.acceptance_avg.toFixed(2)+' accepted/step':'';
- const line='TTFT '+Math.round(t.ttft_ms)+' ms · Prefill '+t.prefill_tok_s.toFixed(1)+' tok/s · Decode '+t.decode_tok_s.toFixed(1)+' tok/s · Context '+j.usage.total_tokens+' / '+capacity+tree;
- $('metrics').textContent=line;if(j.choices[0].finish_reason)add(a,'small',line)
- }
- scrollEnd()
- }}
- const msg={role:'assistant',content:answer.textContent,reasoning_content:trace.textContent};
- if(calls.length){msg.tool_calls=calls;toolForm(a,calls)}
- historyList.push(msg)
- }catch(err){
- $('notice').textContent=err.name==='AbortError'?'Generation stopped':err.message;
- if(controller&&user){
- const last=historyList.pop();$('prompt').value=typeof last.content==='string'?last.content:last.content[0].text;
- if(Array.isArray(last.content)){images=last.content.slice(1).map(p=>p.image_url.url);preview()}
- }
- if(controller&&!user){const retry=add(bubble('Tool results ready'),'button','Retry');retry.onclick=()=>{retry.remove();generate(false)}}
- }finally{controller=null;controls();scrollEnd()}
+function renderUserBubble(m){
+  $('welcome').hidden=true;
+  const art=document.createElement('article');art.className='msg user';
+  const head=document.createElement('div');head.className='msg-head';
+  head.innerHTML='<span class="role-badge">You</span>';
+  art.append(head);
+  const text=typeof m.content==='string'?m.content:(m.content.find(p=>p.type==='text')?.text||'');
+  const displayText=m.uiText??text;
+  if(displayText){
+    const body=document.createElement('div');body.className='md';
+    body.innerHTML=renderMarkdown(displayText);
+    attachCopyHandlers(body);
+    art.append(body);
+  }
+  const att=document.createElement('div');att.className='msg-attachments';
+  if(m.uiDocs?.length){
+    for(const d of m.uiDocs){
+      const pill=document.createElement('span');pill.className='doc-pill';
+      pill.textContent=`📄 ${d.name} (${d.pages}p · ${d.chars.toLocaleString()}字)`;
+      att.append(pill);
+    }
+  }
+  if(Array.isArray(m.content)){
+    for(const p of m.content){
+      if(p.type==='image_url'&&p.image_url?.url){
+        const im=document.createElement('img');im.src=p.image_url.url;im.alt='attached image';
+        att.append(im);
+      }
+    }
+  }
+  if(att.children.length)art.append(att);
+  $('thread').append(art);
+  return art;
 }
+function createAssistantBubble(){
+  $('welcome').hidden=true;
+  const root=document.createElement('article');root.className='msg assistant';
+  const head=document.createElement('div');head.className='msg-head';
+  const badge=document.createElement('span');badge.className='role-badge';badge.textContent='Muse';
+  const tools=document.createElement('div');tools.className='msg-tools';
+  const copyBtn=document.createElement('button');copyBtn.className='btn-sm btn-ghost';copyBtn.textContent='Copy';
+  tools.append(copyBtn);
+  head.append(badge,tools);
+  const think=document.createElement('details');think.className='think';think.hidden=true;
+  const sum=document.createElement('summary');sum.textContent='Thinking / Reasoning';
+  const trace=document.createElement('div');trace.className='md';
+  think.append(sum,trace);
+  const answer=document.createElement('div');answer.className='md';
+  root.append(head,think,answer);
+  $('thread').append(root);
+  return {root,think,trace,answer,copyBtn};
+}
+
+function prettyArgs(raw){
+  try{return JSON.stringify(JSON.parse(raw),null,2);}catch{return String(raw||'');}
+}
+function renderCompletedTools(parent,calls,toolResults){
+  const stack=document.createElement('div');stack.className='tool-stack';
+  for(const c of calls){
+    const f=c.function||{name:'tool',arguments:'{}'};
+    const card=document.createElement('div');card.className='tool-card';
+    const head=document.createElement('div');head.className='tool-head';
+    head.innerHTML=`<span class="tool-badge">⚙ ${escHtml(f.name)}</span><span class="tool-id">${escHtml(c.id||'')}</span><span class="tool-status done">✓ Sent</span>`;
+    const body=document.createElement('div');body.className='tool-body';
+    const lbl=document.createElement('div');lbl.className='tool-section-label';lbl.textContent='Arguments';
+    const pre=document.createElement('pre');pre.className='tool-code';
+    let code=null;
+    if(f.name==='run_js'){try{code=JSON.parse(f.arguments).code;}catch{}}
+    pre.textContent=typeof code==='string'?code:prettyArgs(f.arguments);
+    body.append(lbl,pre);
+    const res=toolResults.get(c.id);
+    if(res){
+      const det=document.createElement('details');det.className='tool-result-card';det.open=true;
+      const s=document.createElement('summary');s.textContent=`Tool Result (${f.name})`;
+      const rp=document.createElement('pre');rp.textContent=typeof res.content==='string'?res.content:JSON.stringify(res.content,null,2);
+      det.append(s,rp);body.append(det);
+    }
+    card.append(head,body);stack.append(card);
+  }
+  parent.append(stack);
+}
+
+function evaluateInBrowser(code){
+  function evaluate({data:code}){
+    const logs=[];
+    const show=x=>typeof x==='string'?x:JSON.stringify(x,(_,v)=>typeof v==='bigint'?String(v):v)??String(x);
+    const console={log:(...args)=>{logs.push(args.map(show).join(' '));}};
+    try{
+      let fn;
+      try{fn=Function('console','"use strict";return (\n'+code.replace(/;\s*$/,'')+'\n)');}
+      catch{fn=Function('console','"use strict";\n'+code);}
+      logs.push('Result: '+show(fn(console)));
+    }catch(e){logs.push('Error: '+String(e));}
+    postMessage(logs.join('\n').slice(0,16000));
+  }
+  return new Promise(resolve=>{
+    const frame=document.createElement('iframe');
+    frame.hidden=true;frame.setAttribute('sandbox','allow-scripts');
+    const finish=value=>{clearTimeout(timer);window.removeEventListener('message',receive);frame.remove();resolve(value);};
+    const receive=e=>{if(e.source===frame.contentWindow&&typeof e.data==='string')finish(e.data.slice(0,16000));};
+    const timer=setTimeout(()=>finish('Error: execution timed out'),3500);
+    window.addEventListener('message',receive);
+    frame.srcdoc=`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src blob:">
+      <script>
+        const worker=new Worker(URL.createObjectURL(new Blob([${JSON.stringify('onmessage='+evaluate.toString())}],{type:'text/javascript'})));
+        function done(s){worker.terminate();parent.postMessage(s,'*');}
+        worker.onmessage=e=>done(String(e.data));worker.onerror=()=>done('Error: worker failed');
+        setTimeout(()=>done('Error: execution timed out'),3000);
+        onmessage=e=>{if(e.source===parent)worker.postMessage(e.data);};
+      <\/script>`;
+    frame.onload=()=>frame.contentWindow?.postMessage(code,'*');
+    document.body.append(frame);
+  });
+}
+
+function renderInteractiveTools(parent,calls,allowAuto=true){
+  pendingTool=true;updateControls();
+  const stack=document.createElement('div');stack.className='tool-stack';
+  const buttons=[],runners=[],statuses=[],inputs=[];
+
+  for(const c of calls){
+    const f=c.function||{name:'tool',arguments:'{}'};
+    let code=null;
+    if(f.name==='run_js'){try{code=JSON.parse(f.arguments).code;}catch{}}
+    const card=document.createElement('div');card.className='tool-card';
+    const head=document.createElement('div');head.className='tool-head';
+    const badge=document.createElement('span');badge.className='tool-badge';badge.textContent='⚙ '+f.name;
+    const idEl=document.createElement('span');idEl.className='tool-id';idEl.textContent=c.id||'';
+    const copyArg=document.createElement('button');copyArg.className='btn-sm btn-ghost';copyArg.textContent='Copy';
+    copyArg.onclick=async()=>{try{await navigator.clipboard.writeText(prettyArgs(f.arguments));copyArg.textContent='Copied';setTimeout(()=>copyArg.textContent='Copy',1100);}catch{}};
+    const status=document.createElement('span');status.className='tool-status';status.textContent='Pending';
+    statuses.push(status);
+    head.append(badge,idEl,copyArg,status);
+
+    const body=document.createElement('div');body.className='tool-body';
+    const lbl=document.createElement('div');lbl.className='tool-section-label';
+    lbl.textContent=typeof code==='string'?'JavaScript Code':'Arguments (JSON)';
+    const pre=document.createElement('pre');pre.className='tool-code';
+    pre.textContent=typeof code==='string'?code:prettyArgs(f.arguments);
+
+    const rlbl=document.createElement('div');rlbl.className='tool-section-label';rlbl.textContent='Tool Result';
+    const ta=document.createElement('textarea');ta.className='tool-input';
+    ta.placeholder=`${f.name} の実行結果を入力…`;
+    inputs.push(ta);
+    body.append(lbl,pre,rlbl,ta);
+
+    if(typeof code==='string'){
+      const act=document.createElement('div');act.className='tool-actions';
+      const run=document.createElement('button');run.className='btn-sm primary';run.textContent='▶ ブラウザで実行して返信';
+      buttons.push(run);
+      const execute=async()=>{
+        run.disabled=true;status.textContent='Running…';status.className='tool-status running';
+        ta.value=await evaluateInBrowser(code);
+        run.disabled=false;status.textContent='Ready';status.className='tool-status';
+      };
+      runners.push(execute);
+      run.onclick=async()=>{await execute();submit.click();};
+      act.append(run);body.append(act);
+    }
+    card.append(head,body);stack.append(card);
+  }
+
+  const foot=document.createElement('div');foot.className='tool-actions';
+  const submit=document.createElement('button');submit.className='primary';submit.textContent='ツール結果を送信 ↑';
+  submit.onclick=async()=>{
+    if(!submit.isConnected||buttons.some(b=>b.disabled)||inputs.some(t=>!t.value.trim()))return;
+    calls.forEach((c,i)=>{
+      currentChat.messages.push({role:'tool',tool_call_id:c.id,name:c.function.name,content:inputs[i].value});
+      statuses[i].textContent='✓ Sent';statuses[i].className='tool-status done';
+      inputs[i].disabled=true;
+    });
+    buttons.forEach(b=>b.remove());foot.remove();
+    pendingTool=false;updateControls();
+    await saveCurrentChat();
+    generate(false);
+  };
+  foot.append(submit);stack.append(foot);
+  parent.append(stack);
+
+  if(allowAuto&&$('autojs').checked&&autoTurns<5&&runners.length===calls.length){
+    autoTurns++;
+    Promise.all(runners.map(r=>r())).then(()=>submit.click());
+  }
+}
+
+/* ---------- Generation & Streaming ---------- */
+$('stop').onclick=()=>controller?.abort();
+$('send').onclick=()=>generate(true);
+document.querySelectorAll('.chip').forEach(ch=>{
+  ch.onclick=()=>{$('prompt').value=ch.dataset.q;$('send').click();};
+});
+
+function apiMessages(msgs){
+  const out=[];
+  for(const m of msgs){
+    const clean={role:m.role,content:m.content};
+    if(m.reasoning_content)clean.reasoning_content=m.reasoning_content;
+    if(m.tool_calls)clean.tool_calls=m.tool_calls;
+    if(m.tool_call_id)clean.tool_call_id=m.tool_call_id;
+    if(m.name)clean.name=m.name;
+    out.push(clean);
+  }
+  return out;
+}
+
+async function generate(isUser){
+  if(controller)return;
+  if(!currentChat)currentChat=makeChat();
+  if(isUser)autoTurns=0;
+  $('notice').textContent='';
+
+  let userMsgSnapshot=null;
+  try{
+    const body={
+      model:'muse-glimmer-1.5-30b-nvfp4',
+      stream:true,
+      stream_options:{include_timings:true,include_usage:true},
+      max_tokens:+$('max').value||2048,
+      reasoning_effort:$('reasoning').value,
+      stop:$('stops').value.split('\n').filter(Boolean)
+    };
+    for(const k in ranges)body[k]=+$(k).value;
+    if($('seed').value.trim())body.seed=$('seed').value.trim();
+    if($('enableTools').checked){
+      const parsedTools=validateTools();
+      if(!parsedTools)throw Error('Tools JSON の形式が正しくありません');
+      body.tools=parsedTools;
+      body.tool_choice=$('choice').value;
+    }
+
+    if(isUser){
+      const rawText=$('prompt').value;
+      if(!rawText.trim()&&!pendingImages.length&&!pendingDocs.length)return;
+      let fullText=rawText;
+      if(pendingDocs.length){
+        const docPrefix=pendingDocs.map(d=>`[Attached PDF: ${d.name}]\n${d.text}\n[/Attached PDF]`).join('\n\n');
+        fullText=rawText.trim()?`${docPrefix}\n\n${rawText}`:docPrefix;
+      }
+      const content=pendingImages.length
+        ?[{type:'text',text:fullText},...pendingImages.map(im=>({type:'image_url',image_url:{url:im.url}}))]
+        :fullText;
+      const msg={
+        role:'user',
+        content,
+        uiText:rawText,
+        uiDocs:pendingDocs.map(d=>({name:d.name,pages:d.pages,chars:d.chars}))
+      };
+      if(currentChat.messages.length===0){
+        currentChat.title=autoTitle(rawText||(pendingDocs[0]?.name||''));
+      }
+      userMsgSnapshot={rawText,images:[...pendingImages],docs:[...pendingDocs]};
+      currentChat.messages.push(msg);
+      renderUserBubble(msg);
+      $('prompt').value='';promptEl.style.height='54px';
+      pendingImages=[];pendingDocs=[];renderPreview();
+      await saveCurrentChat();
+    }
+
+    const sys=$('system').value.trim();
+    body.messages=sys
+      ?[{role:'system',content:sys},...apiMessages(currentChat.messages)]
+      :apiMessages(currentChat.messages);
+
+    controller=new AbortController();updateControls();
+    $('metrics').textContent='Waiting for first token…';scrollEnd();
+
+    const res=await fetch('/v1/chat/completions',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:controller.signal
+    });
+    if(!res.ok){
+      let msg=`HTTP ${res.status}`;
+      try{msg=(await res.json()).error.message||msg;}catch{}
+      throw Error(msg);
+    }
+
+    const a=createAssistantBubble();
+    let rawAnswer='',rawReason='',lastMetrics='',rafId=0;
+    const calls=[];
+    const flushRender=()=>{
+      rafId=0;
+      if(rawReason){a.think.hidden=false;a.trace.innerHTML=renderMarkdown(rawReason);attachCopyHandlers(a.trace);}
+      if(rawAnswer){a.answer.innerHTML=renderMarkdown(rawAnswer);attachCopyHandlers(a.answer);}
+      scrollEnd();
+    };
+    const scheduleRender=()=>{if(!rafId)rafId=requestAnimationFrame(flushRender);};
+    a.copyBtn.onclick=async()=>{
+      try{await navigator.clipboard.writeText(rawAnswer);a.copyBtn.textContent='Copied!';setTimeout(()=>a.copyBtn.textContent='Copy',1200);}catch{}
+    };
+
+    const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer='',done=false;
+    while(!done){
+      const part=await reader.read();
+      if(part.done)break;
+      buffer+=part.value;
+      const frames=buffer.split('\n\n');
+      buffer=frames.pop();
+      for(const frame of frames){
+        const line=frame.split('\n').find(l=>l.startsWith('data: '));
+        if(!line)continue;
+        const data=line.slice(6);
+        if(data==='[DONE]'){done=true;break;}
+        const j=JSON.parse(data);
+        const choice=j.choices?.[0];
+        if(choice?.delta){
+          const d=choice.delta;
+          if(d.reasoning_content){rawReason+=d.reasoning_content;scheduleRender();}
+          if(d.content){rawAnswer+=d.content;scheduleRender();}
+          for(const {index,...call} of d.tool_calls||[])calls[index]=call;
+        }
+        if(j.timings&&j.usage){
+          const t=j.timings;
+          const tree=t.tree_mode&&t.tree_mode!=='off'?` · Tree ${t.tree_mode} (${t.acceptance_avg.toFixed(2)} tok/step)`:'';
+          lastMetrics=`TTFT ${Math.round(t.ttft_ms)} ms · Prefill ${t.prefill_tok_s.toFixed(1)} tok/s · Decode ${t.decode_tok_s.toFixed(1)} tok/s · Context ${j.usage.total_tokens} / ${capacity}${tree}`;
+          $('metrics').textContent=lastMetrics;
+        }
+      }
+    }
+    if(rafId)cancelAnimationFrame(rafId);
+    flushRender();
+    if(lastMetrics){
+      const sm=document.createElement('small');sm.className='msg-metrics';sm.textContent=lastMetrics;a.root.append(sm);
+    }
+
+    const assistantMsg={role:'assistant',content:rawAnswer,reasoning_content:rawReason,metrics:lastMetrics};
+    if(calls.length){
+      assistantMsg.tool_calls=calls;
+      renderInteractiveTools(a.root,calls,true);
+    }
+    currentChat.messages.push(assistantMsg);
+    await saveCurrentChat();
+  }catch(err){
+    $('notice').textContent=err.name==='AbortError'?'生成を停止しました':err.message;
+    if(isUser&&userMsgSnapshot&&currentChat.messages.length){
+      // Restore prompt if aborted/errored before assistant produced anything
+      const last=currentChat.messages[currentChat.messages.length-1];
+      if(last.role==='user'){
+        currentChat.messages.pop();
+        $('thread').lastElementChild?.remove();
+        $('prompt').value=userMsgSnapshot.rawText;
+        pendingImages=userMsgSnapshot.images;
+        pendingDocs=userMsgSnapshot.docs;
+        renderPreview();
+        await saveCurrentChat();
+      }
+    }else if(!isUser){
+      const retryWrap=document.createElement('div');retryWrap.style.cssText='max-width:840px;margin:8px auto';
+      const retry=document.createElement('button');retry.className='btn-ghost';retry.textContent='↻ ツール結果から再試行';
+      retry.onclick=()=>{retryWrap.remove();generate(false);};
+      retryWrap.append(retry);$('thread').append(retryWrap);
+    }
+  }finally{
+    controller=null;updateControls();scrollEnd();
+  }
+}
+
+/* ---------- Boot ---------- */
+(async()=>{
+  chats=await dbGetAll();
+  if(chats.length){
+    chats.sort((a,b)=>b.updatedAt-a.updatedAt);
+    loadChat(chats[0]);
+  }else{
+    startNewChat();
+  }
+  // Re-render KaTeX once deferred script finishes loading
+  window.addEventListener('load',()=>{if(currentChat&&currentChat.messages.length)loadChat(currentChat);});
+})();
 </script>
+</body>
 </html>

@@ -329,6 +329,8 @@ pub fn render(
     let rf = &req["response_format"];
     if rf["type"].s() == "json_schema" && matches!(rf["json_schema"]["schema"], J::O(..)) {
         sys.push(format!("In your final response to the user's latest message the output must adhere to the following json schema: {}",esc(&rf["json_schema"]["schema"].to_string())))
+    } else if rf["type"].s() == "json_object" {
+        sys.push("In your final response to the user's latest message, respond with a single valid JSON object only.".into())
     }
     if !explicit {
         sys.push(format!("Reasoning strength: {strength}."))
@@ -413,7 +415,14 @@ pub fn render(
                         let parsed;
                         let mut a = &f["arguments"];
                         if let J::S(s) = a {
-                            parsed = J::try_parse(s).ok_or("invalid arguments JSON")?;
+                            parsed = if s.trim().is_empty() {
+                                J::O(Default::default(), vec![])
+                            } else {
+                                J::try_parse(s).ok_or("invalid arguments JSON")?
+                            };
+                            a = &parsed
+                        } else if *a == J::Null {
+                            parsed = J::O(Default::default(), vec![]);
                             a = &parsed
                         }
                         let J::O(map, keys) = a else {

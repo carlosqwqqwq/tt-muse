@@ -548,3 +548,196 @@ fn bad_requests() {
     }
     assert_eq!(steps.load(Relaxed), 0)
 }
+
+const ANTHROPIC: &str = "/v1/messages";
+const ANTHROPIC_COUNT: &str = "/v1/messages/count_tokens";
+
+fn send_raw_http(addr: &Endpoint, raw_http: &str) -> String {
+    let timeout = Some(Duration::from_secs(4));
+    let mut s: Socket = match addr {
+        Endpoint::Tcp(a) => {
+            let s = TcpStream::connect(a).unwrap();
+            s.set_read_timeout(timeout).unwrap();
+            Box::new(s)
+        }
+        Endpoint::Local(tx) => {
+            let (a, b) = Pipe::pair();
+            tx.send(Box::new(b)).unwrap();
+            Box::new(a)
+        }
+    };
+    s.write_all(raw_http.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn openai_compat_extensions_and_chunked_body() {
+    let (addr, _) = start("a", false);
+    // Single model retrieval (200 & 404)
+    let m = J::parse(&get(&addr, &format!("/v1/models/{MODEL}"), ""));
+    assert_eq!(m["id"].s(), MODEL);
+    let nf = send_raw_http(&addr, "GET /v1/models/nonexistent HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(nf.starts_with("HTTP/1.1 404"));
+    assert_eq!(
+        J::parse(nf.split_once("\r\n\r\n").unwrap().1)["error"]["type"].s(),
+        "not_found_error"
+    );
+
+    // CORS headers allow Anthropic SDK headers too
+    let opt = send_raw_http(&addr, "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(opt.starts_with("HTTP/1.1 204"));
+    assert!(opt.contains("x-api-key"));
+    assert!(opt.contains("anthropic-version"));
+
+    // max_completion_tokens: null, n: 1, response_format: json_object, model echo, stream_options.include_usage
+    let body = r#"{"model":"custom-model","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"max_completion_tokens":null,"n":1,"response_format":{"type":"json_object"},"stream":true,"stream_options":{"include_usage":true}}"#;
+    let sse = get(&addr, CHAT, body);
+    assert!(sse.contains(r#""model":"custom-model""#));
+    assert!(sse.contains(r#""choices":[],"usage""#));
+    assert!(sse.ends_with("data: [DONE]\n\n"));
+
+    // n > 1 rejected cleanly
+    let mut bad_n = String::new();
+    request(
+        &addr,
+        CHAT,
+        r#"{"messages":[{"role":"user","content":"hi"}],"n":2}"#,
+    )
+    .read_to_string(&mut bad_n)
+    .unwrap();
+    assert!(bad_n.starts_with("HTTP/1.1 400"));
+
+    // Transfer-Encoding: chunked POST body
+    let payload = r#"{"prompt":"hi","max_tokens":1}"#;
+    let chunked = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        payload.len(),
+        payload
+    );
+    let resp = send_raw_http(&addr, &chunked);
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let j = J::parse(resp.split_once("\r\n\r\n").unwrap().1);
+    assert_eq!(j["choices"].arr()[0]["text"].s(), "a");
+}
+
+#[test]
+fn anthropic_messages_sync_and_stream() {
+    let script = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>Hello!END...";
+    let req_body = r#"{"model":"claude-sonnet-4-5","max_tokens":256,"system":[{"type":"text","text":"Be concise.","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"enabled","budget_tokens":4096},"stop_sequences":["END"],"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}]}"#;
+    let tr = super::anthropic::translate_request(&J::parse(req_body), "medium", 256).unwrap();
+    let n = chat::render(&tr.req, &date(), &tr.effort, &Tools::default())
+        .unwrap()
+        .0
+        .len();
+    let mut bytes = script.as_bytes().to_vec();
+    bytes.rotate_right((n - 1) % script.len());
+    let (addr, _) = start(bytes, false);
+
+    // 1. count_tokens returns exact token count without mutating cache
+    let cnt = J::parse(&get(&addr, ANTHROPIC_COUNT, req_body));
+    assert_eq!(cnt["input_tokens"].n(), n);
+
+    // 2. Non-streaming /v1/messages
+    let resp = J::parse(&get(&addr, ANTHROPIC, req_body));
+    assert_eq!(resp["type"].s(), "message");
+    assert_eq!(resp["role"].s(), "assistant");
+    assert_eq!(resp["model"].s(), "claude-sonnet-4-5");
+    assert_eq!(resp["stop_reason"].s(), "stop_sequence");
+    assert_eq!(resp["stop_sequence"].s(), "END");
+    let blocks = resp["content"].arr();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"].s(), "thinking");
+    assert_eq!(blocks[0]["thinking"].s(), "plan");
+    assert_eq!(blocks[1]["type"].s(), "text");
+    assert_eq!(blocks[1]["text"].s(), "Hello!");
+    assert_eq!(resp["usage"]["input_tokens"].n(), n);
+    assert!(resp["usage"]["output_tokens"].n() > 0);
+
+    // 3. Streaming /v1/messages
+    let stream_body = req_body.replacen('{', r#"{"stream":true,"#, 1);
+    let sse = get(&addr, ANTHROPIC, &stream_body);
+    assert!(sse.contains("event: message_start\n"));
+    assert!(sse.contains("event: ping\n"));
+    assert!(sse.contains(r#""type":"thinking_delta""#));
+    assert!(sse.contains(r#""type":"text_delta""#));
+    assert!(sse.contains("event: content_block_stop\n"));
+    assert!(sse.contains("event: message_delta\n"));
+    assert!(sse.contains(r#""stop_reason":"stop_sequence""#));
+    assert!(sse.contains(r#""stop_sequence":"END""#));
+    assert!(sse.contains("event: message_stop\n"));
+    let mut thinking = String::new();
+    let mut text = String::new();
+    for frame in sse.split("\n\n") {
+        if let Some(line) = frame.lines().find(|l| l.starts_with("data: ")) {
+            let j = J::parse(&line[6..]);
+            match j["delta"]["type"].s() {
+                "thinking_delta" => thinking += j["delta"]["thinking"].s(),
+                "text_delta" => text += j["delta"]["text"].s(),
+                _ => (),
+            }
+        }
+    }
+    assert_eq!((thinking, text), ("plan".into(), "Hello!".into()));
+}
+
+#[test]
+fn anthropic_tool_use_vision_and_errors() {
+    let script = r#" to=calc<|message|><atem:function_calls><atem:invoke name="calc"><atem:parameter name="x">42</atem:parameter></atem:invoke></atem:function_calls>STOP"#;
+    let base_req = r#"{"model":"muse","max_tokens":256,"stop_sequences":["STOP"],"tools":[{"name":"calc","description":"Compute","input_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}],"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"Compute 42"}]}"#;
+    let tr = super::anthropic::translate_request(&J::parse(base_req), "medium", 256).unwrap();
+    let tools = Tools::new(&tr.req).unwrap();
+    let n = chat::render(&tr.req, &date(), &tr.effort, &tools)
+        .unwrap()
+        .0
+        .len();
+    let mut bytes = script.as_bytes().to_vec();
+    bytes.rotate_right((n - 1) % script.len());
+    let (addr, _) = start(bytes, false);
+
+    // Non-streaming tool_use
+    let resp = J::parse(&get(&addr, ANTHROPIC, base_req));
+    assert_eq!(resp["stop_reason"].s(), "tool_use");
+    let tu = &resp["content"].arr()[0];
+    assert_eq!(tu["type"].s(), "tool_use");
+    assert_eq!(tu["name"].s(), "calc");
+    assert_eq!(tu["input"]["x"].n(), 42);
+    assert!(tu["id"].s().starts_with("toolu_"));
+
+    // Streaming tool_use
+    let stream_req = base_req.replacen('{', r#"{"stream":true,"#, 1);
+    let sse = get(&addr, ANTHROPIC, &stream_req);
+    assert!(sse.contains(r#""type":"tool_use""#));
+    assert!(sse.contains(r#""type":"input_json_delta""#));
+    assert!(sse.contains(r#""stop_reason":"tool_use""#));
+
+    // Multi-turn tool_result + trailing user text + base64 image block
+    let follow_up = r#"{"model":"muse","max_tokens":4,"tools":[{"name":"calc","description":"Compute","input_schema":{"type":"object","properties":{"x":{"type":"integer"}}}}],"messages":[{"role":"user","content":"Compute 42"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"calc","input":{"x":42}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"84"},{"type":"text","text":"Now check this image"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"Yg=="}}]}]}"#;
+    let fresp = J::parse(&get(&addr, ANTHROPIC, follow_up));
+    assert_eq!(fresp["type"].s(), "message");
+    assert!(fresp["usage"]["input_tokens"].n() > 0);
+
+    // Anthropic error envelope
+    let mut bad = String::new();
+    request(&addr, ANTHROPIC, r#"{"messages":[]}"#)
+        .read_to_string(&mut bad)
+        .unwrap();
+    assert!(bad.starts_with("HTTP/1.1 400"));
+    let ej = J::parse(bad.split_once("\r\n\r\n").unwrap().1);
+    assert_eq!(ej["type"].s(), "error");
+    assert_eq!(ej["error"]["type"].s(), "invalid_request_error");
+}
+
+#[test]
+fn webui_contains_math_table_ime_pdf_tool_and_history_support() {
+    let (addr, _) = start("a", false);
+    let html = get(&addr, "/", "");
+    assert!(html.contains("katex"));
+    assert!(html.contains("pdfjs-dist"));
+    assert!(html.contains("compositionstart"));
+    assert!(html.contains("compositionend"));
+    assert!(html.contains("table-wrap"));
+    assert!(html.contains("tool-card"));
+    assert!(html.contains("indexedDB"));
+}

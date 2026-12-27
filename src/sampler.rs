@@ -237,6 +237,7 @@ pub struct StopBuffer<'a> {
     stop: &'a [String],
     buf: String,
     pub stopped: bool,
+    pub matched: Option<&'a str>,
 }
 impl<'a> StopBuffer<'a> {
     pub fn new(stop: &'a [String]) -> Self {
@@ -244,6 +245,7 @@ impl<'a> StopBuffer<'a> {
             stop,
             buf: String::new(),
             stopped: false,
+            matched: None,
         }
     }
     pub fn push(&mut self, s: &str) -> String {
@@ -251,15 +253,26 @@ impl<'a> StopBuffer<'a> {
             return String::new();
         }
         self.buf.push_str(s);
-        if let Some(i) = self.stop.iter().filter_map(|x| self.buf.find(x)).min() {
+        if let Some((i, pat)) = self
+            .stop
+            .iter()
+            .filter(|x| !x.is_empty())
+            .filter_map(|x| self.buf.find(x).map(|i| (i, x.as_str())))
+            .min_by_key(|(i, _)| *i)
+        {
             self.stopped = true;
+            self.matched = Some(pat);
             self.buf.truncate(i);
             return self.flush();
         }
         let n = self
             .buf
             .char_indices()
-            .find(|(i, _)| self.stop.iter().any(|x| x.starts_with(&self.buf[*i..])))
+            .find(|(i, _)| {
+                self.stop
+                    .iter()
+                    .any(|x| !x.is_empty() && x.starts_with(&self.buf[*i..]))
+            })
             .map_or(self.buf.len(), |x| x.0);
         self.buf.drain(..n).collect()
     }

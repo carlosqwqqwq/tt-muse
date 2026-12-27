@@ -21,7 +21,7 @@ The project currently targets x86-64 Linux with one Blackhole P150a card.
   - **BFP8 (`--kv bfp8`, default for `--batch > 1`):** BFP8 on all 52 layers, with a **262,144-token** total KV budget shared across streams (`prompt_tokens + max_tokens <= 262,144 / B`) and closer agreement to non-speculative single-stream greedy decoding in our tests.
 - **Speculative decoding (DFlash2):** Pass `--assistant DIR` to enable the 5-layer DFlash2 draft model (`--tree-mode dynamic|expected|linear|chain32`, default `dynamic`). Speculative decoding activates only under greedy-compatible sampling with neutral repetition/presence/frequency penalties and available taps; otherwise generation falls back to ordinary decoding. Optional host prompt N-gram lookup (`MUSE_NGRAM=1`) and serial verification against single-stream greedy decoding (`--verify-guard` / `--verify-guard-margin`) are supported.
 - **Vision input** runs on the P150a in the HTTP server and single-stream `--device` mode. Pass `--image PATH` to the CLI. Set `MUSE_VISION_CPU=1` for host FP32 vision with device text generation, or use `--cpu-ref` to run both on the CPU.
-- **Serving & UI:** `--serve ADDR` exposes `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`, SSE streaming, `reasoning_content` splitting, `tool_calls`, image attachments, prefix KV caching, and a lightweight WebUI at `/`. **Note:** The HTTP server has no built-in authentication or TLS; bind to loopback (`127.0.0.1`) or place it behind an authenticated reverse proxy.
+- **Serving & UI:** `--serve ADDR` exposes both **OpenAI-compatible** (`POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`, `GET /v1/models/{id}`) and **Anthropic Messages-compatible** (`POST /v1/messages`, `POST /v1/messages/count_tokens`) APIs with SSE streaming, `reasoning_content` / `thinking` blocks, `tool_calls` / `tool_use`, image attachments, chunked request bodies, prefix KV caching, and a built-in WebUI at `/` supporting Markdown tables, LaTeX/KaTeX math, Japanese IME-safe input, structured tool-call cards, browser-side PDF text/image import (`PDF.js`), and persistent `IndexedDB` chat history. **Note:** The HTTP server has no built-in authentication or TLS; bind to loopback (`127.0.0.1`) or place it behind an authenticated reverse proxy.
 
 ## Getting started
 
@@ -45,7 +45,7 @@ The build and default unit tests require no Tenstorrent hardware and no model we
 
 Model directory precedence is `--model DIR` → `MUSE_MODEL_DIR` → `./Muse-Glimmer-1.5-30B-NVFP4`. DFlash2 assistant weights are passed via `--assistant DIR` (or `MUSE_ASSISTANT_DIR` in ignored hardware tests).
 
-### OpenAI-compatible server and WebUI
+### OpenAI / Anthropic-compatible server and WebUI
 
 ```sh
 export MUSE_MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4
@@ -55,7 +55,7 @@ export MUSE_MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4
     --tree-mode dynamic
 ```
 
-Open `http://127.0.0.1:8080/` in a browser for the interactive WebUI (temperature, `top_p`, `top_k`, `reasoning_effort`, image upload, and function calling).
+Open `http://127.0.0.1:8080/` in a browser for the interactive WebUI (Markdown tables, LaTeX math via KaTeX, Japanese IME-safe input, structured Function Calling cards, image & browser-side PDF text/image upload, persistent conversation history, and sampling controls). Clients using either the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) or the Anthropic Messages API (`/v1/messages`, `/v1/messages/count_tokens`) can connect directly to the same address.
 
 ### CLI examples
 

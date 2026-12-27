@@ -1,3 +1,4 @@
+mod anthropic;
 mod engine;
 mod http;
 #[cfg(test)]
@@ -6,7 +7,7 @@ mod worker;
 
 use crate::{json::J, sampler::SamplingParams};
 pub use engine::{InferenceEngine, P150, Prediction};
-use http::{Socket, error, route};
+use http::{Socket, anthropic_error, error, route};
 use std::{
     net::TcpListener,
     sync::atomic::AtomicUsize,
@@ -16,7 +17,7 @@ use worker::dispatch;
 
 const MODEL: &str = "muse-glimmer-1.5-30b-nvfp4";
 const JSON: &str = "application/json";
-const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n";
+const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n";
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub fn date() -> String {
@@ -34,9 +35,24 @@ struct Config {
     level: String,
     cached: AtomicUsize,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    OpenAiChat,
+    OpenAiCompletion,
+    AnthropicMessages,
+    AnthropicCountTokens,
+}
+
+impl Kind {
+    pub(super) fn is_anthropic(self) -> bool {
+        matches!(self, Self::AnthropicMessages | Self::AnthropicCountTokens)
+    }
+}
+
 struct Job {
     socket: Socket,
-    raw: bool,
+    kind: Kind,
     req: J,
     start: Instant,
 }
@@ -51,8 +67,8 @@ pub fn serve<E: InferenceEngine>(
 ) {
     let sockets = listener.incoming().filter_map(|r| {
         let s = r.ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
-        s.set_write_timeout(Some(Duration::from_secs(10))).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+        s.set_write_timeout(Some(Duration::from_secs(30))).ok()?;
         s.set_nodelay(true).ok()?;
 
         Some(Box::new(s) as Socket)
