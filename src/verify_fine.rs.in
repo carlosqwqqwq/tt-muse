@@ -1,0 +1,25 @@
+// The packed QK and both PV products clear Dst half zero only. Keep
+// eight partial sums per row in half one until the final QK.
+#[inline(never)]
+fn verify_exp(first: bool, last: bool) {
+    issue!(0xb2010000);
+    issue!(0x3700000f);
+    issue!(0x8a00300a);
+    let rows = 64;
+    let bank = 0;
+    // INSERT_FINE
+        if !first {
+            op(0x7013e000 + 320 + r);
+            issue!(0x850a0100);
+            issue!(0x8f000000);
+        }
+        if last {
+            issue!(0x7c000030);
+            unsafe { crate::tt_bare::tensix_seq!(repeat 7; 0x94000333u32, 0x850a0300u32) }
+            issue!(0x8f000000);
+        }
+        op(0x7204e000 + 320 + r);
+    }
+    issue!(0xa28e0800);
+    drain();
+}

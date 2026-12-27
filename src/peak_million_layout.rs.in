@@ -1,0 +1,49 @@
+// Two panels per wave, 16 query heads per KV head. Divide each
+// panel's 1024 rows into four 48-row and twenty-six 32-row jobs.
+// Each 10 x 6 mesh now has exactly 60 jobs. The longest job uses
+// three strips, which the 512-row QK, mask, and PV paths all support.
+#[inline(always)]
+pub fn assignment(wave: u32, rank: u32) -> (u32, u32, u32, u32) {
+    let block = first_block(wave) + rank / 30;
+    let job = rank % 30;
+    let first = 32 * job + 16 * job.min(4);
+    (block, first / 64, first % 64, if job < 4 { 48 } else { 32 })
+}
+
+#[inline(always)]
+pub const fn first_block(wave: u32) -> u32 {
+    wave * 2
+}
+
+#[inline(always)]
+pub const fn end_block(wave: u32) -> u32 {
+    first_block(wave) + 2
+}
+
+// Rotate heads inside each KV group as in the full-width scheduler.
+// A strip never crosses a 16-token boundary. Its mask thus has one
+// edge position even when a job continues into another query head.
+#[inline(always)]
+fn rotation(token: u32) -> u32 {
+    token % 64 / 16 * 3
+}
+
+#[inline(always)]
+pub fn strip_head(slot: u32, token: u32) -> u32 {
+    (slot + 16 - rotation(token)) % 16
+}
+
+#[inline(always)]
+pub fn query(token: u32, head: u32) -> (u32, u32, u32) {
+    let strip = (head + rotation(token)) % 16 * 4 + token % 64 / 16;
+    let (job, part) = if strip < 12 {
+        (strip / 3, strip % 3)
+    } else {
+        (4 + (strip - 12) / 2, strip % 2)
+    };
+    let rank = token / 64 % 2 * 30 + job;
+    let (q, g) = query_buffers(token / 128);
+    let row = part * 16 + token % 16;
+    let peer = head / 16 * 6 + rank / 6 * 12 + rank % 6;
+    (peer, q + row * 512, g + row * 512)
+}

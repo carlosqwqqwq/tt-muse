@@ -1,0 +1,23 @@
+            // The two live strips are in opposite Dst16 halves. W
+            // selects the half, Z the first row within an 8-row group.
+            // Y advances 32 rows per PACR, which reads r, r+8, r+16,
+            // r+24. After four reads restore Y and advance Z by one.
+            // The four 16-instruction groups start at rows 0,128,4,132.
+            // This restores canonical K order and BFP exponent groups.
+            cfg(13, (16384 << 16) | 32);
+            fence();
+            op(0x5480000f + half);
+            unsafe {
+                crate::tt_bare::tensix_seq!(
+                    0xb2260001u32, 0xb2271010u32, 0x50840000u32, 0x04000103u32,
+                );
+                crate::tt_bare::tensix_seq!(repeat 4;
+                    0x41028000u32, 0x41028000u32, 0x41028000u32, 0x41030000u32,
+                );
+                crate::tt_bare::tensix_seq!(
+                    0x54800001u32, 0x50840004u32, 0x04000100u32,
+                    0x50840000u32, 0x04000100u32,
+                    0x54800101u32, 0x50840004u32, 0x040000f0u32, 0x41020001u32,
+                    0xa2420008u32, 0xb2260000u32, 0xb2270000u32,
+                );
+            }

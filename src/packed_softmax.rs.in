@@ -1,0 +1,84 @@
+// Keep the resident polynomial and reduction order. Address each pair
+// of column parities from one face base, without an offset function in
+// the inner loop. The SFPU's 32-word replay is local to TRISC2.
+#[inline(never)]
+pub fn block_exp(rows: u32) {
+    issue!(0xb2010000);
+    issue!(0x3700000f);
+    issue!(0x8a00300a);
+    imm(1, 0.088388346);
+    imm(2, 12582912.);
+    for g in 0..rows / 4 {
+        let r = g * 4;
+        let a = g / 2 * 32 + g % 2 * 4;
+        op(0x7003e000 + a);
+        macro_rules! reduce {
+            ($($off:literal),*) => {$(op(0x7033e000+a+$off); issue!(0x92000031);)*};
+        }
+        reduce!(2, 8, 10, 16, 18, 24, 26);
+        for _ in 0..7 {
+            issue!(0x94000033);
+            issue!(0x92000031);
+        }
+        op(0x7204e000 + 256 + r);
+        for j in 0..8 {
+            let d = a + j / 2 * 8 + j % 2 * 2;
+            op(0x7033e000 + d);
+            issue!(0x850a3032);
+            issue!(0x8f000000);
+            issue!(0x86031932);
+            issue!(0x8f000000);
+            imm(5, -80.);
+            issue!(0x92000351);
+            if d == 0 {
+                record_exp();
+            } else {
+                issue!(0x04000200);
+            }
+            op(0x7264e000 + d);
+        }
+        op(0x7003e000 + a);
+        macro_rules! sum {
+            ($($off:literal),*) => {$(op(0x7033e000+a+$off); issue!(0x850a0300); issue!(0x8f000000);)*};
+        }
+        sum!(2, 8, 10, 16, 18, 24, 26);
+        issue!(0x7c000030);
+        for _ in 0..7 {
+            issue!(0x94000333);
+            issue!(0x850a0300);
+            issue!(0x8f000000);
+        }
+        op(0x7204e000 + 320 + r);
+    }
+    issue!(0xa28e0800);
+    drain();
+}
+
+#[inline(never)]
+pub fn pack_p(rows: u32) {
+    issue!(0x71227fff);
+    for g in 0..rows / 4 {
+        let a = g / 2 * 32 + g % 2 * 4;
+        op(0x7013e000 + 256 + g * 4);
+        for face in 0..4 {
+            macro_rules! pair {
+                ($parity:expr) => {{
+                    let d = a + face * 8 + $parity;
+                    op(0x7003e000 + d);
+                    issue!(0x86001900);
+                    issue!(0x8f000000);
+                    issue!(0x7a00f045);
+                    issue!(0x7afe1445);
+                    issue!(0x79000204);
+                    issue!(0x79000404);
+                    op(0x7204e000 + d);
+                }};
+            }
+            pair!(0);
+            pair!(2);
+        }
+    }
+    issue!(0xa28e0800);
+    drain();
+    pack_faces(0x3d000, rows, 64);
+}

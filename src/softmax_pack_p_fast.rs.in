@@ -1,0 +1,99 @@
+#[inline(always)]
+pub fn pack_flash_p(rows: u32, bank: u32, zero: tt::Semaphore, guard: tt::Semaphore, tag: u32) {
+    // Fast pack: p = beta * weight is formed by the SFPLOADMACRO MAD
+    // template (L16 = L1 * loaded). The store writes FP32 to Dst and
+    // the hardware PACR converts to BF16. No software RNE loop.
+    const SEQ: u32 = 0x13008400; // MAD delay 0 (in place), store delay 2
+    const T0: u32 = 0x84010900; // L(VD) = L1 * L(VD) + L9
+    unsafe {
+        crate::tt_bare::tensix_seq!(
+            0x710a0000u32 | (T0 & 0xffff),
+            0x71080000u32 | (T0 >> 16),
+            0x91000000u32,
+            0x8f000000u32,
+            0x710a0000u32 | (SEQ & 0xffff),
+            0x71080000u32 | (SEQ >> 16),
+            0x91000040u32,
+            0x8f000000u32,
+            0x910f0481u32,
+            0x8f000000u32
+        );
+    }
+    for g in 0..rows / 4 {
+        let a = g / 2 * 32 + g % 2 * 4;
+        op(0xb2010000 + bank + a);
+        // Load beta from the two-column staged copy and broadcast it
+        // from lanes 0 and 4 to all eight lanes of every row.
+        op(0x7013e000 + 192 + g * 4 - a);
+        issue!(0x94000133); issue!(0x8f000000);
+        issue!(0x92000131); issue!(0x8f000000);
+        issue!(0x94000133); issue!(0x94000333); issue!(0x92000131); issue!(0x8f000000);
+        // Eight SFPLOADMACROs cover four faces x two column parities.
+        if g == 0 {
+            issue!(0x04000083);
+            unsafe {
+                crate::tt_bare::tensix_seq!(
+                    0x9303e000u32,
+                    0x9333e002u32,
+                    0x9303e009u32,
+                    0x9323e00bu32,
+                    0x9303e010u32,
+                    0x9333e012u32,
+                    0x9303e019u32,
+                    0x9323e01bu32
+                );
+            }
+        } else {
+            issue!(0x04000080);
+        }
+        // Let the last MAD read L1 before the next group reloads beta.
+        issue!(0x8f000000);
+        issue!(0x8f000000);
+    }
+    issue!(0x8f000000); issue!(0x8f000000);
+    issue!(0x8f000000); issue!(0x8f000000);
+    issue!(0xb2010000);
+    issue!(0xa28e0800);
+    drain();
+    issue!(0x91000081);
+    issue!(0x8f000000);
+    // The four BF16 faces are contiguous. Keep a single PACR stream
+    // open until the final quartet. The next PV acquires its own
+    // packer registers only after ready publication and this drain.
+    let cfg = |index, word| unsafe { crate::tt_bare::tensix::cfg(index, word) };
+    zero.wait(tag + 3);
+    guard.wait(tag + 3);
+    cfg(70, 0x59);
+    cfg(69, 0x3d000 / 16 - 1);
+    cfg(13, (16384 << 16) | super::super::fpu_attn::P_Z_STRIDE);
+    fence();
+    issue!(0x5e803c00);
+    issue!(0xb2280004);
+    issue!(0xb2271010);
+    for face in 0..4 {
+        op(0x5480000f + (bank << 1));
+        op(0x50840000 + super::super::fpu_attn::pack_row(face, 0));
+        let repeat = 0x04000000 + ((rows / 4 - 1) << 4);
+        if face == 0 {
+            op(repeat + 3);
+            for _ in 0..super::super::fpu_attn::extra_strips(rows) {
+                unsafe { crate::tt_bare::tensix_seq!(repeat 2; 0x41018000u32, 0x41010000u32) }
+            }
+            issue!(0x41018000);
+            issue!(0x41010000);
+            issue!(0x41018000);
+        } else {
+            op(repeat);
+        }
+        op(0x41000000 + u32::from(face == 3));
+    }
+    issue!(0xa2420008);
+    issue!(0xb2280000);
+    issue!(0xb2270000);
+    drain();
+    cfg(13, 16384);
+    cfg(70, 1);
+    fence();
+    issue!(0xb2050004);
+    drain();
+}

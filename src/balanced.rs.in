@@ -1,0 +1,88 @@
+            if WIDTH == 2 {
+                // Cut the group-major panel stream into 15 contiguous
+                // ranges per bank. Only boundary groups need a reduction.
+                let batch = super::direct_panel::BATCH_STREAM;
+                let grid = super::direct_panel::BATCH_STREAM && down;
+                let lanes = 15;
+                let lane = t / 8;
+                let count = if paired { 78 } else { groups };
+                let length = pitch * 256;
+                let slot = |g: u32| if paired { g % 39 / 13 * 2 + g / 39 } else { g / lanes };
+                let owner = |g: u32| if paired { g % 13 } else { g % lanes };
+                for start in (0..k).step_by(window_k as usize) {
+                    let span = if grid {8.min(39-lane/3*8)} else {window_k.min(k - start)};
+                    let total = count * span;
+                    let first = lane * total / lanes;
+                    let end = (lane + 1) * total / lanes;
+                    let rank = |p: u32| ((p + 1) * lanes - 1) / total;
+                    // Batch primary writes land directly in the final
+                    // accumulator. Six secondary inboxes end at 0x88000.
+                    // Down uses five or six contiguous slots from 0x50000.
+                    let inbox = |s: u32, r: u32| {
+                        if grid {0x50000+r*16384}
+                        else if !batch { 0x70000 + (s+r*6)*16384 }
+                        else if r==0 {0x50000 + s*16384}
+                        else {0x70000 + (s+r-1)*16384}
+                    };
+                    if start!=0 {
+                        if H==0 {multicast(start);}
+                        team.sync();
+                    }
+                    {
+                        let mut p=first;
+                        let mut y=0x20000;
+                        while p<end {
+                            let g=p/span;
+                            let i=p%span;
+                            let n=(end-p).min(span-i);
+                            if H!=0 {
+                                let serial=counter(0x1b540).load();
+                                super::direct_panel::run_stream::<H,false,false>(workers,t,0,
+                                    xbase(start+i),y,pitch,n,if paired || k==39 {2}else{3},128+super::direct_panel::RING_SLOTS+256*(p!=first) as u32,serial);
+                            }
+                            // NCRISC sends the preceding result while the three
+                            // Tensix threads begin filling the alternate slot.
+                            let ready=tt::Barrier::new(sem(0x1b600),sem(0x1b640),4).unwrap();
+                            ready.wait();
+                            if H==0 {
+                                send(t,y,owner(g)*8+t%8,
+                                    inbox(slot(g),lane-rank(g*span)),length);
+                            }
+                            y^=0x4000;
+                            p+=n;
+                        }
+                    }
+                    team.sync();
+                    if H == 4 {
+                        for j in (lane..groups).step_by(lanes as usize) {
+                            let g = if paired { paired_group(j) } else { j };
+                            let s = slot(g);
+                            let dst = data(0x50000+s*16384,length/4);
+                            for r in (batch as u32)..=if grid {if matches!(g,3|7|12) {4} else {5}} else {rank((g+1)*span-1)-rank(g*span)} {
+                                let a = inbox(s,r);
+                                if !batch && start == 0 && r == 0 {
+                                    unsafe { crate::tt_bare::trisc2::rvv::copy_f32(a,dst,length); }
+                                } else {
+                                    ops::residual_add(dst,data(a,length/4));
+                                }
+                            }
+                        }
+                    }
+                    // H4 untilizes its own result. GateUp needs only a
+                    // local handoff to H2 before loading the reduced pair.
+                    if batch {
+                        if paired {rendezvous();}
+                    } else if start+span==k { team.sync(); } else { rendezvous(); }
+                }
+            } else if WIDTH==3 && !RING_READ && b<=32 {
+                // All 13 vocabulary slices fit in one window. Walk K
+                // inside each group to keep its partial sums in Dst.
+                if H!=1 {
+                    let count=if t%8>=5 && groups==35 {34}else{groups};
+                    for j in (t/8..count).step_by(15) {
+                        super::direct_panel::run::<H, true, false>(workers,t,w+j*k*18432,
+                            xbase(0),0x50000+j/15*16384,pitch,k,3);
+                    }
+                }
+                team.sync();
+            } else

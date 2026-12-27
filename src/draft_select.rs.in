@@ -1,0 +1,28 @@
+// A hart owns whole lists. Use two ordered BF16 prefixes per word to
+// reject pairs, then compare the full keys on every possible tie.
+if RING_READ {
+    if c % 5 != H { continue; }
+    let dst = 0xe9000 + c * 128;
+    let floor = || unsafe { ((dst + 120) as *const u32).read_volatile() };
+    let mut cut = floor();
+    for pair in 0..32 {
+        let p = (src + pair * 8) as *const u32;
+        let (a, b) = unsafe { (p.read_volatile(), p.add(1).read_volatile()) };
+        // Once the threshold is positive, negative lanes can be
+        // discarded. Setting the lane sign bits prevents borrow.
+        let high = 0x80008000;
+        let lanes = (a >> 16) | (b & 0xffff0000);
+        let threshold = (cut >> 16 & 0x7fff) * 0x10001;
+        if cut >> 31 != 0 && ((lanes | high) - threshold) & !lanes & high == 0 {
+            continue;
+        }
+        for (offset, bits) in [(0, a), (1, b)] {
+            let key = if bits >> 31 != 0 { !bits } else { bits ^ 0x80000000 };
+            if key >= cut {
+                top_candidate(dst, key, g * 64 + pair * 2 + offset);
+                cut = floor();
+            }
+        }
+    }
+    continue;
+}

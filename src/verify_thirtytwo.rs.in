@@ -1,0 +1,176 @@
+// One worker per (node, group). Node owners also publish the speculative KV.
+fn verify_attention<const H: u32, const WIDTH: u32>(team: &mut Team<WIDTH>, l: u32, pos: u32) {
+    use super::super::fpu_attn as f;
+    let t = team.t;
+    // The first four rows have at most four ancestors. For deeper
+    // rows a second tile handles the upper eight heads.
+    let helper = t >= 64;
+    let root = if helper {
+        if t < 92 { t - 60 } else { t - 56 }
+    } else {
+        t
+    };
+    let owner = root % 32;
+    let group = root / 32;
+    let first = if helper { 8 } else { 0 };
+    let end = if !helper && owner >= 4 { 8 } else { 16 };
+    let size = (end - first) * 512;
+    let meta = 0x1cc00 + owner * 16;
+    let depth = unsafe { (meta as *const u32).read_volatile() };
+    let lo = if l % 4 == 3 {
+        0
+    } else {
+        (pos + depth).saturating_sub(2047) / 64
+    };
+    let blocks = pos.div_ceil(64) - lo;
+    let off = group * 8192 + first * 512;
+    let kv = 0x70000;
+    if t < 32 {
+        if H == 4 {
+            let s = data(S, 8);
+            scale(Y + 16384, 256, s[1]);
+            scale(Y + 17408, 256, s[2]);
+            for i in 0..2 {
+                rotate_head(Y + 16384 + i * 512, l % 4 != 3, false, 0x1c800);
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            io(
+                t,
+                Y + 16384,
+                0xd6200000 + (l * 64 + owner) * 2048,
+                2048,
+                true,
+            );
+            send(t, Y + 16384, 119, kv + owner * 2048, 2048);
+        }
+    }
+    {
+        if H == 0 {
+            for i in 0..4 {
+                unsafe { ((f::CTRL + i * 64) as *mut u32).write_volatile(0) }
+            }
+            if t != owner {
+                transfer(t, Y + off, owner, Y + off, size, false, One);
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            if t != owner {
+                transfer(t, Y + 18432 + off, owner, Y + 18432 + off, size, false, One);
+            }
+            if !helper && pos <= 64 && t % 4 != 0 {
+                transfer(t, 0xd8000, t & !3, 0xd8000, BLOCK, false, One);
+            }
+        }
+        if H == 4 {
+            scale(Y + off, size / 4, data(S, 8)[0]);
+            for i in first..end {
+                rotate_head(Y + group * 8192 + i * 512, l % 4 != 3, true, 0x1c800);
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            send(t, Y + off, root, f::Q + off, size);
+        }
+        if H == 4 {
+            scale(Y + 18432 + off, size / 4, data(S, 8)[3]);
+        }
+    }
+    team.sync();
+    if H == 0 && t == 119 {
+        unsafe {
+            tt::transfers_on(t, One, |q| {
+                let buf = loc(kv, 32 * 2048);
+                q.multicast(One, buf, Mesh::ALL, buf, false, tt::Axis::X)
+                    .ok()
+                    .unwrap();
+            });
+        }
+    }
+    if t < 64 {
+        if H != 1 {
+            let job = f::Job {
+                layer: l,
+                start: pos - 1,
+                tokens: 1,
+                first: lo * 64,
+                blocks,
+                bank: 0,
+                address: depth + 1,
+                leader: (pos <= 64) as u32,
+                rows: 1,
+                cols: 1,
+                partial: 1,
+                shards: 1,
+            };
+            unsafe { f::decode::<H, true, DefaultCache>(t, job, group, ATTENTION_PHASES) }
+        }
+    }
+    team.sync();
+    {
+        if H == 0 && helper {
+            transfer(t, f::OUT + 4096, root, f::OUT + 4096, 4096, false, One);
+            transfer(t, f::STATE, root, f::STATE, 192, false, One);
+        }
+        rendezvous();
+        if H == 4 {
+            let mask = unsafe { ((meta + 4) as *const u32).read_volatile() };
+            // A node sees the same keys on every head. Compact the mask once.
+            let mut keys = [0u32; 32];
+            let mut count = 0;
+            for j in 0..32 {
+                if mask & (1 << j) != 0 {
+                    keys[count] = kv + group * 512 + j * 2048;
+                    count += 1;
+                }
+            }
+            let keys = &keys[..count];
+            for h in first..end {
+                let a = Y + group * 8192 + h * 512;
+                let q = data(a, 128);
+                // The first panel is already an unnormalized accumulator.
+                // Scale it only once for all visible suffix rows.
+                let acc = data(f::OUT + h * 512, 128);
+                let stats = data(f::STATE + h * 12, 3);
+                let (max, mut sum) = (stats[0], stats[1]);
+                use crate::user::ondevice_ops::rvv;
+                let scores = data(0x80000, 32);
+                for (score, &key) in scores.iter_mut().zip(keys) {
+                    *score = ops::dot(q, data(key, 128));
+                }
+                let c = [
+                    0.088388346,
+                    core::f32::consts::LOG2_E,
+                    ops::HI,
+                    ops::LO,
+                    -80.,
+                ];
+                let (next, extra) = unsafe {
+                    rvv::softmax_weights(&mut scores[..count], &c, ops::POLY.as_ptr(), max)
+                };
+                let mut alpha = ops::exp(ops::sub(max, next));
+                sum = ops::madd(sum, alpha, extra);
+                for (&score, &key) in scores.iter().zip(keys) {
+                    unsafe { rvv::update_128(acc, data(key + 1024, 128), alpha, score) }
+                    alpha = 1.;
+                }
+                ops::gate_output(acc, data(a + 18432, 128), sum);
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            for i in first / 4..end / 4 {
+                send(
+                    t,
+                    f::OUT + i * 2048,
+                    group * 4 + i,
+                    0x58000 + owner * 2048,
+                    2048,
+                );
+            }
+        }
+    }
+    team.sync();
+}

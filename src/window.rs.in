@@ -1,0 +1,33 @@
+        // R starts at 0x158000. Two 208 KiB windows fit below it.
+        // Draft SUM occupies 0x100000, so its two windows straddle SUM.
+        let draft = WIDTH == 0 && RING_READ;
+        // Resident native projections after the 845 FC panels use at
+        // most 13 compact slices in [0x110000, 0x144000), above SUM.
+        let resident = draft && hi == 0 && b == 16 && w >= DRAFT_BASE + 845 * 18432;
+        let compact = resident || WIDTH==2 || WIDTH==3 && !RING_READ && b<=32;
+        let pitch = if compact { b.max(16) } else { 64 };
+        let bytes = pitch * 1024;
+        // Down has consumed Y. Reuse it for two 320 KiB windows
+        // spanning [0xb8000, R), above the staged slice at 0xb0000.
+        let down = WIDTH == 2 && k == 39 && pitch == 16;
+        let window_k = if down { 20 } else if resident { k } else if draft { 2 } else if compact && k <= 13 { 13 } else { 208 / pitch };
+        let xbase = |i: u32| {
+            if resident { 0x110000 + i * bytes } else if draft {
+                [0xe0000, 0xf0000, 0x110000, 0x120000][(i % 4) as usize]
+            } else {
+                (if down { 0xb8000 } else { 0xf0000 }) + i % (2 * window_k) * bytes
+            }
+        };
+        let multicast = |i: u32| {
+            // A single root serializes overlapping multicast trees. NCRISC
+            // gathers the next window on NoC 1 during BRISC reads on NoC 0.
+            if t == 0 {
+                // Compact Stage X has already populated the root window.
+                if !compact || k > 13 {
+                for j in i..k.min(i + window_k) {
+                    transfer(t, xbase(j), j, 0xb0000, bytes, false, One);
+                }
+                }
+                broadcast(xbase(i), window_k.min(k - i) * bytes);
+            }
+        };

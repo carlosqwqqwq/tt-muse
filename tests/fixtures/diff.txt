@@ -1,0 +1,7 @@
+Complete the unified diff that changes only the default timeout to 60.
+-def fetch(url, timeout=30):
+-    response = requests.get(url, timeout=timeout)
+-    response.raise_for_status()
+-    return response.json()
++def fetch(url, timeout=60):
++    response = requests.get(url, timeout=timeout)

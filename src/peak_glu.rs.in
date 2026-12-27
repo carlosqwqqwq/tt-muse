@@ -1,0 +1,27 @@
+                // Both products still occupy native 64-row Dst slices in
+                // L1. The packer emits one BF16 strip per page. The two
+                // NoC harts can release that page while the next pair is
+                // unpacked, leaving 0x90000..0xd0000 on X owners intact.
+                if t < 104 {
+                    use super::super::peak_wire::{Writes,direction};
+                    let physical=local_group(t);
+                    let sender=if H<2 {Some(Writes::new(t,H,8192))}else{None};
+                    for page in 0..8 {
+                        let g=0x50000+page*16384;
+                        let dst=0x30000+page*8192;
+                        if H==2 { hw_nvfp4::load_pair(g,g+0x20000); }
+                        rendezvous();
+                        if H==4 {
+                            let s=data(S,8);
+                            hw_nvfp4::silu(dst,s[5],s[6]);
+                        }
+                        rendezvous();
+                        let peer=window*13+physical/8+13+page/4*52;
+                        if let Some(ref sends)=sender {
+                            if direction(t,peer)==H {
+                                sends.send(dst,peer,0x90000+page%4*65536+physical%8*8192);
+                            }
+                        }
+                    }
+                    if let Some(sends)=sender {sends.drain();}
+                }

@@ -1,0 +1,88 @@
+// The first 128*n elements of Dst hold gate logits. Use the same
+// range reduction and reciprocal refinement as the SwiGLU kernel.
+#[inline(never)]
+pub fn sigmoid(dst: u32, n: u32, scale: f32) {
+    op(0xb2010000);
+    op(0x3700000f);
+    op(0x8a00300a);
+    imm(2, 12582912.);
+    for a in (0..n * 8).step_by(2) {
+        op(0x7003e000 + a);
+        imm(5, scale);
+        op(0x86005902);
+        imm(5, -80.);
+        op(0x7c000031);
+        op(0x92000351);
+        op(0x7c000331);
+        op(0x92000351);
+        op(0x7c000331);
+        if a == 0 {
+            record_exp()
+        } else {
+            op(0x04000200)
+        }
+        op(0x850a6a60);
+        imm(7, f32::from_bits(0x7ef311c3));
+        op(0x7c000640);
+        op(0x79000746);
+        op(0x7c000651);
+        for _ in 0..3 {
+            op(0x84054a30);
+            op(0x8f000000);
+            op(0x84043440);
+            op(0x8f000000);
+        }
+        op(0x7244e000 + a);
+    }
+    op(0xa28e0800);
+    drain();
+    pack_vector(dst, n * 128);
+}
+#[inline(never)]
+pub fn normalize(dst: u32, n: u32, inv: f32, post: bool) {
+    op(0xb2010000);
+    op(0x3700000f);
+    op(0x8a00300a);
+    imm(3, inv);
+    for a in (0..n / 16).step_by(2) {
+        op(0x7003e000 + a);
+        op(0x7013e000 + 64 + a);
+        op(0x7023e000 + 128 + a);
+        op(0x86003902);
+        op(0x850a1a10);
+        op(0x8f000000);
+        op(0x86001902);
+        op(0x8f000000);
+        if post {
+            op(0x850a0200);
+            op(0x8f000000);
+        }
+        op(0x7204e000 + a);
+    }
+    op(0xa28e0800);
+    drain();
+    pack_vector(dst, n);
+}
+#[inline(never)]
+fn pack_vector(dst: u32, n: u32) {
+    for (i, v) in [
+        (1, 1 << 29),
+        (12, 64 << 16),
+        (18, 1),
+        (68, 0),
+        (70, 1),
+        (40, 0),
+        (13, 16384),
+        (69, dst / 16 - 1),
+    ] {
+        cfg(i, v);
+    }
+    fence();
+    op(0x5e803c00);
+    op(0x5480000f);
+    for i in 0..n / 64 {
+        op(0x50840000 + 4 * i);
+        op(0x41000000 + u32::from(i + 1 == n / 64));
+    }
+    drain();
+}

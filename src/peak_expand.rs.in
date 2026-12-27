@@ -1,0 +1,160 @@
+    const STRIDED_EXPAND: bool = false;
+    pub fn expand<const H: u32, const FAST: bool, const WIDTH: u32>(
+        gate: tt::Barrier,
+        base: u32,
+        _fp8: bool,
+        _rows: bool,
+        bfp: bool,
+        init: bool,
+    ) {
+        // The producer uses bit 0 of the aligned input address to select
+        // the spare QKV panel. This bit is never sent to the unpacker.
+        let dst = if base & 1 == 0 { 0x40000 } else { 0x80000 };
+        let base = base & !1;
+        let weight_count = if STRIDED_EXPAND { 0x5e20fc00 } else { 0x5e27fc00 };
+        if H == 2 {
+            for (i, v) in [(1, 0), (49, 0), (71, 0), (86, 0x100010), (70, 0x569)] {
+                direct_cfg(i, v)
+            }
+            for v in [
+                0xb2010000, 0xb2050000, 0xb20c0000, 0xb21c0000, weight_count, 0x5160000b,
+            ] {
+                op(v)
+            }
+            drain()
+        }
+        if H == 3 {
+            for v in [
+                0xb2010000, 0xb2050000, 0xb20c0000, 0xb21c0000, 0x3700000f, 0x8a00300a,
+            ] {
+                op(v)
+            }
+            // Matrix products overwrite replay instructions but do not
+            // touch the SFPU constants or macro definitions between panels.
+            if init {
+                {
+                    configure_lut_macro();
+                    // Macro 1 multiplies the decoded values by the broadcast FP8 scale.
+                    op(0x710a0900);
+                    op(0x71088607);
+                    op(0x91000010);
+                    op(0x8f000000);
+                    op(0x710ac500);
+                    op(0x71085300);
+                    op(0x91000050);
+                    op(0x8f000000);
+                    op(0x91003081);
+                    op(0x8f000000);
+                }
+                lut();
+            }
+            if STRIDED_EXPAND {
+                // Two free Dst halves (semaphore 2). Unpacking transfers
+                // one to 0, conversion to 1 and packing back to 2.
+                // Initialize even on a warm panel, before the local gate.
+                unsafe {
+                    crate::tt_bare::tensix_seq!(0xa3200004u32, 0xa3200008u32, 0xa3220010u32);
+                }
+            }
+            drain()
+        }
+        let sem = |i: u32| unsafe {
+            tt::Semaphore::new(tt::Local::new(0x1b100 + i * 64, 64).unwrap()).unwrap()
+        };
+        if !STRIDED_EXPAND { sem(H).swap(0); }
+        gate.wait();
+        // Each half of Dst holds one 4096-element strip and its 256
+        // raw scales. The unpacker and packer may overlap conversion
+        // of the other half, but neither may reclaim a live strip.
+        for p in 0..8 {
+            let slot = (p & 1) * 512;
+            let scale = slot + 256;
+            if H == 2 {
+                if STRIDED_EXPAND {
+                    // SEMWAIT B1 blocks the following SEMGET until
+                    // its sole consumer owns a credit for this half.
+                    unsafe { crate::tt_bare::tensix_seq!(0xa6010011u32, 0xa5000010u32); }
+                    // STRIDED_UNPACK
+                } else {
+                    if p >= 2 { sem(4).wait(p-1); }
+                    unpack_panel::<true>(base, p, false, slot);
+                }
+                direct_cfg(71, 1 << 22);
+                direct_cfg(64, 0x10001a);
+                direct_cfg(65, 0x10010);
+                direct_cfg(66, 1);
+                direct_cfg(72, 0x81a);
+                direct_cfg(76, base / 16 + 1152 + p * 16 - 1);
+                direct_cfg(84, 64 + scale * 16);
+                fence();
+                op(0x5e23fc00);
+                op(0x5420000f);
+                op(0x42000081);
+                op(0xa2400006);
+                drain();
+                op(weight_count);
+            } else if H == 3 {
+                if STRIDED_EXPAND {
+                    unsafe { crate::tt_bare::tensix_seq!(0xa6010005u32, 0xa5000004u32); }
+                } else {
+                    sem(2).wait(p + 1);
+                }
+                {
+                    expand_lut(slot);
+                    for b in 0..4 {
+                        for offset in 0..2 {
+                            let parity = offset * 2;
+                            op(0xb2010000);
+                            op(0x7071e000 + scale + b * 4 + parity);
+                            // Each scale group still covers 16 K positions.
+                            // Paired groups are interleaved at a stride of 8.
+                            let row = if STRIDED_EXPAND { b % 2 * 128 + b / 2 * 4 } else { b * 64 };
+                            op(0xb2010000 + slot + row + parity);
+                            if b==0 && offset==0 {
+                                unsafe {
+                                    if STRIDED_EXPAND {
+                                        crate::tt_bare::tensix::record_loads::<16, 8, 7>()
+                                    } else {
+                                        crate::tt_bare::tensix::record_loads::<16, 4, 7>()
+                                    }
+                                }
+                            } else {
+                                op(0x04000100);
+                            }
+                        }
+                    }
+                    for _ in 0..3 {
+                        op(0x8f000000)
+                    }
+                    op(0xb2010000);
+                    op(0xa28e0800);
+                    drain();
+                }
+            } else if H == 4 {
+                if STRIDED_EXPAND {
+                    unsafe { crate::tt_bare::tensix_seq!(0xa6010009u32, 0xa5000008u32); }
+                } else {
+                    sem(3).wait(p + 1);
+                }
+                pack::<FAST, WIDTH>(dst + p * 8192, bfp, slot, true);
+            }
+            if STRIDED_EXPAND {
+                // Block SEMPOST and the producer's unit until its work
+                // has retired. Only C1 (unpacker 0), C11 (SFPU) and
+                // C3 (packer) are needed. No source-bank wait here.
+                unsafe {
+                    if H == 2 {
+                        crate::tt_bare::tensix_seq!(0xa2050002u32, 0xa4000004u32);
+                    } else if H == 3 {
+                        crate::tt_bare::tensix_seq!(0xa2810800u32, 0xa4000008u32);
+                    } else if H == 4 {
+                        crate::tt_bare::tensix_seq!(0xa2030008u32, 0xa4000010u32);
+                    }
+                }
+            } else {
+                sem(H).swap(p + 1);
+            }
+        }
+        if STRIDED_EXPAND && H >= 2 { drain() }
+        gate.wait();
+    }

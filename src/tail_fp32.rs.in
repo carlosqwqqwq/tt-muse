@@ -1,0 +1,177 @@
+// One page stores 32 complete K/V records, transposed only in local L1.
+// Keep unaligned and unsupported dimensions away from these TRISC2
+// routines. Keys and queries have 128 lanes. Every score uses four
+// ordered FMAs per lane, then the original ascending 32-lane sum.
+#[cfg(target_arch = "riscv32")]
+pub(crate) mod fp32_page {
+    use super::super::prefill_tail::{fresh_key, fresh_value};
+    use super::Online;
+
+    // Both launchers reserve [0x26600, 0x27000) for the arithmetic.
+    const SCORES: u32 = 0x26600;
+    const WEIGHTS: u32 = 0x26700;
+    const FLAGS: u32 = WEIGHTS + 256;
+    const _: () = {
+        assert!(SCORES + 32 * 4 <= WEIGHTS);
+        assert!(FLAGS + 32 * 4 <= 0x27000);
+    };
+
+    // Page-local channel blocks [d,d+32,d+64,d+96] each contain all
+    // 32 positions at one channel. Zero unused positions before tiling.
+    #[inline(never)]
+    pub(crate) fn transpose(raw: u32, page: u32, rows: u32) {
+        let first = raw + rows * 2048;
+        if rows < 32 {
+            unsafe {
+                core::arch::asm!(
+                    ".option push", ".option arch,+zve32x",
+                    "vsetvli {tmp},zero,e32,m8,ta,ma","vmv.v.i v0,0",
+                    "2:", "vse32.v v0,({p})", "addi {p},{p},128", "bne {p},{end},2b",
+                    ".option pop",tmp=out(reg) _,p=inout(reg)first=>_,end=in(reg)raw+32*2048,
+                    options(nostack)
+                );
+            }
+        }
+        for group in 0..2 {
+            let src = raw + group * 512;
+            let dst = page + fresh_key(group, 0);
+            unsafe {
+                core::arch::asm!(
+                    ".option push", ".option arch,+zve32x",
+                    "vsetvli {tmp},zero,e32,m8,ta,ma",
+                    "2:",".rept 4",
+                    "vlse32.v v0,({src}),{pitch}","addi {src},{src},128",
+                    "vse32.v v0,({dst})","addi {dst},{dst},128",".endr",
+                    "addi {src},{src},-508","bne {src},{end},2b",".option pop",
+                    tmp=out(reg) _, src=inout(reg)src=>_, end=in(reg)src+128,
+                    dst=inout(reg)dst=>_,pitch=in(reg)2048,options(nostack)
+                );
+                for r in 0..32 {
+                    crate::tt_bare::trisc2::rvv::copy_f32(
+                        src + 1024 + r * 2048,
+                        super::super::ondevice_ops::buf(
+                            (page + fresh_value(group, r)) as usize,
+                            128,
+                        ),
+                        512,
+                    );
+                }
+            }
+        }
+    }
+
+    // Keep one independent accumulator per key. Adding a lane's value
+    // to v0 in each iteration is exactly dot_32's ordered horizontal sum.
+    #[inline(never)]
+    fn scores(q: u32, k: u32) {
+        use core::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
+        unsafe {
+            core::arch::asm!(
+                ".option push", ".option arch,+f,+zve32f",
+                "fmv.w.x ft4,{inv}","fmv.w.x ft5,{div}",
+                "vsetvli {tmp},zero,e32,m8,ta,ma","vmv.v.i v0,0",
+                "2:","vmv.v.i v8,0",
+                "flw ft0,0({q})","flw ft1,128({q})","flw ft2,256({q})","flw ft3,384({q})",
+                "vle32.v v16,({k})","addi {k},{k},128","vle32.v v24,({k})","addi {k},{k},128",
+                "vfmacc.vf v8,ft0,v16","vle32.v v16,({k})","addi {k},{k},128",
+                "vfmacc.vf v8,ft1,v24","vle32.v v24,({k})","addi {k},{k},128",
+                "vfmacc.vf v8,ft2,v16","vfmacc.vf v8,ft3,v24",
+                "vfadd.vv v0,v0,v8","addi {q},{q},4","bne {q},{end},2b",
+                "vfmul.vf v8,v0,ft4","vfnmsac.vf v0,ft5,v8","vfmacc.vf v8,ft4,v0",
+                "vse32.v v8,({out})",".option pop",
+                inv=in(reg)(FRAC_1_SQRT_2/8.).to_bits(),div=in(reg)(8.*SQRT_2).to_bits(),
+                tmp=out(reg) _,q=inout(reg)q=>_,end=in(reg)q+128,k=inout(reg)k=>_,
+                out=in(reg)SCORES,options(nostack)
+            );
+        }
+    }
+
+    // Separate the two ordered scalar scans. The exponential of each
+    // nonpositive difference is independent between the scans. Keep the
+    // original range reduction, seven FMAs and split powers down to -104.
+    #[inline(never)]
+    fn coefficients(m: f32, l: f32, lo: u32, rows: u32) -> (f32, f32) {
+        use super::super::ondevice_ops::{HI, LO, POLY};
+        const C: [f32; 5] = [-104., core::f32::consts::LOG2_E, 12582912., HI, LO];
+        let (mut m, mut l) = (m.to_bits(), l.to_bits());
+        unsafe {
+            core::arch::asm!(
+                ".option push", ".option arch,+f,+zve32f",
+                "flw ft2,0({c})", "flw ft3,4({c})", "flw ft4,8({c})", "flw ft5,12({c})", "flw ft6,16({c})",
+                "flw fa0,0({poly})", "flw fa1,4({poly})", "flw fa2,8({poly})", "flw fa3,12({poly})",
+                "flw fa4,16({poly})", "flw fa5,20({poly})", "flw fa6,24({poly})", "flw fa7,28({poly})",
+                "fmv.w.x ft7,{m}", "fmv.w.x ft8,{l}", "mv {p},{src}","mv {flag},{flags}",
+                // Read only the visible scores, compacting differences to an
+                // aligned base before the first vector load or store.
+                "mv {r},{first}","2:","flw ft10,0({r})","addi {r},{r},4","flt.s {lt},ft7,ft10",
+                "sw {lt},0({flag})","addi {flag},{flag},4", "beqz {lt},3f",
+                "fsub.s ft9,ft7,ft10", "fmv.s ft7,ft10", "j 4f",
+                "3:", "fsub.s ft9,ft10,ft7",
+                "4:","fsw ft9,0({p})","addi {p},{p},4","bne {p},{end},2b",
+                "mv {p},{src}","li {lt},-126","li {bias},127",
+                "5:","sub {n},{end},{p}","srli {n},{n},2","minu {n},{n},{cap}",
+                "vsetvli zero,{n},e32,m4,ta,ma","vle32.v v4,({p})",
+                "vmflt.vf v0,v4,ft2","vfmax.vf v4,v4,ft2",
+                "vfmul.vf v8,v4,ft3","vfadd.vf v8,v8,ft4","vsub.vx v12,v8,{magic}",
+                "vfsub.vf v8,v8,ft4","vfnmsac.vf v4,ft5,v8","vfnmsac.vf v4,ft6,v8",
+                "vmax.vx v20,v12,{lt}","vsub.vv v16,v12,v20",
+                "vadd.vx v16,v16,{bias}","vadd.vx v20,v20,{bias}",
+                "vsll.vi v16,v16,23","vsll.vi v20,v20,23",
+                "vfmv.v.f v24,fa0",
+                ".irp coeff,fa1,fa2,fa3,fa4,fa5,fa6,fa7",
+                "vfmv.v.f v28,\\coeff","vfmadd.vv v24,v4,v28",".endr",
+                "vfmul.vv v24,v24,v16","vfmul.vv v24,v24,v20",
+                "vmerge.vim v24,v24,0,v0","vse32.v v24,({p})",
+                "sh2add {p},{n},{p}","bne {p},{end},5b",
+                "mv {p},{src}","mv {flag},{flags}",
+                "6:","flw ft11,0({p})","lw {lt},0({flag})","addi {p},{p},4","addi {flag},{flag},4",
+                "fmv.s ft10,fa7","beqz {lt},7f","fmv.s ft10,ft11","fmv.s ft11,fa7",
+                "7:","fmadd.s ft8,ft8,ft10,ft11",
+                "fsw ft10,0({dst})","fsw ft11,4({dst})","addi {dst},{dst},8","bne {p},{end},6b",
+                "fmv.x.w {m},ft7", "fmv.x.w {l},ft8", ".option pop",
+                c=in(reg)C.as_ptr(),poly=in(reg)POLY.as_ptr(),magic=in(reg)C[2].to_bits(),
+                src=in(reg)SCORES,end=in(reg)SCORES+rows*4,dst=inout(reg)WEIGHTS=>_,
+                flags=in(reg)FLAGS,cap=in(reg)16,r=out(reg) _, first=in(reg)SCORES+lo*4,
+                m=inout(reg)m,l=inout(reg)l,p=out(reg) _,flag=out(reg) _,lt=out(reg) _,bias=out(reg) _,n=out(reg) _,options(nostack)
+            );
+        }
+        (f32::from_bits(m), f32::from_bits(l))
+    }
+
+    #[inline(never)]
+    fn numerator(out: u32, v: u32, rows: u32) {
+        for half in [0, 256] {
+            unsafe {
+                core::arch::asm!(
+                    ".option push", ".option arch,+f,+zve32f",
+                    "vsetvli {tmp},zero,e32,m8,ta,ma",
+                    "vle32.v v0,({a})","vle32.v v8,({b})",
+                    "2:","lw {tmp},0({p})","flw ft1,4({p})","addi {p},{p},8",
+                    "vle32.v v16,({v})","addi {v},{v},128","vle32.v v24,({v})","addi {v},{v},384",
+                    // A new maximum always has unit weight for V. Otherwise
+                    // the old finite numerator is multiplied by exactly one.
+                    "beq {tmp},{one},3f","fmv.w.x ft0,{tmp}",
+                    "vfmul.vf v0,v0,ft0","vfmul.vf v8,v8,ft0","3:",
+                    "vfmacc.vf v0,ft1,v16","vfmacc.vf v8,ft1,v24","bne {p},{end},2b",
+                    "vse32.v v0,({a})","vse32.v v8,({b})",".option pop",
+                    tmp=out(reg) _,one=in(reg)1f32.to_bits(),a=in(reg)out+half,b=in(reg)out+half+128,
+                    v=inout(reg)v+half=>_,p=inout(reg)WEIGHTS=>_,end=in(reg)WEIGHTS+rows*8,
+                    options(nostack)
+                );
+            }
+        }
+    }
+
+    /// Push rows [lo, hi) from this page in ascending position order.
+    /// Called on TRISC2 with 0 <= lo < hi <= 32 and a disjoint accumulator.
+    #[inline(never)]
+    pub(crate) fn push(state: &mut Online<'_>, q: u32, page: u32, group: u32, lo: u32, hi: u32) {
+        scores(q, page + fresh_key(group, 0));
+        (state.m, state.l) = coefficients(state.m, state.l, lo, hi - lo);
+        numerator(
+            state.acc.as_mut_ptr() as u32,
+            page + fresh_value(group, lo),
+            hi - lo,
+        );
+    }
+}

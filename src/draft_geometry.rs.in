@@ -1,0 +1,20 @@
+/// A panel may contribute no keys to a later row at the sliding boundary.
+/// The final panel always contains all bidirectional speculative rows.
+#[inline(always)]
+fn draft_bounds(end: u32, width: u32, row: u32, block: u32, stop: u32) -> (u32, u32) {
+    if block == stop {
+        (0, width)
+    } else {
+        (
+            (end + row).saturating_sub(2047 + block * 64).min(64),
+            (end - block * 64).min(64),
+        )
+    }
+}
+
+// A new logical panel aliases the oldest physical panel after wrap.
+// Its unwritten tail still contains visible history.
+#[inline(always)]
+fn draft_preserve(block: u32, first: u32, pos: u32) -> bool {
+    block >= 32 || first == 0 && !pos.is_multiple_of(64)
+}

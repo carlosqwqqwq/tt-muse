@@ -1,0 +1,33 @@
+                        // All tiles notify the high corner directly after local completion.
+                        q.notify(One, Peer::new(119, slot(1)).unwrap(), slot(3)).unwrap();
+                        // Every publisher receives the previous epoch before
+                        // entering this gather. Each multicast is ACKed before
+                        // that publisher can enter the next gather.
+                        let down = n == 39 * 16384 || n == 39 * 8192 || n == 39 * 4096;
+                        if t == 119 {
+                            wait(1, 120*self.epoch);
+                            (0x1c080 as *mut u32).write_volatile(self.epoch);
+                            if down {
+                                // Release the other four high corners by unicast.
+                                for r in 0..4 {
+                                    let dst=Peer::new(r*24+23,slot(2)).unwrap();
+                                    let _=q.write(One,slot(2),dst).unwrap();
+                                }
+                                q.barrier();
+                            }
+                        } else {
+                            wait(2,self.epoch);
+                        }
+                        if t==119 || (down && t%24==23) {
+                            let (mesh,bytes)=if down {
+                                // NoC 1 travels left and up within a two-row band.
+                                (Mesh::new(t-23,2,12).unwrap(),(if t==119 {7}else{8})*(n/39))
+                            } else {(Mesh::ALL,n)};
+                            let mut offset=0;
+                            while offset<bytes {
+                                let part=loc(a+offset,(bytes-offset).min(131072));
+                                q.multicast(One,part,mesh,part,false,tt::Axis::X).unwrap();
+                                offset+=131072;
+                            }
+                            q.multicast(One,slot(2),mesh,slot(2),false,tt::Axis::X).unwrap();
+                        }

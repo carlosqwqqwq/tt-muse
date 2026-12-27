@@ -1,0 +1,12 @@
+        // TRISC1 publishes each packed post-MLP residual in order.
+        // The NoC0 weight read has already retired when BRISC sends
+        // the first write on NoC1. Only its ACK releases this L1 slot
+        // for NCRISC to fetch the same row in the next 512-row chunk.
+        if stream!=0 && (h==0 || (h==1 && stream>=256)) {
+            for slot in 0..owners {
+                let (bank,row)=super::flush_row(stream,t,slot,h==1);
+                counter(if h==0 {OUTPUT_READY}else{REUSABLE}).wait(slot+1);
+                stream_io(t,bank,X_LONG+row*HIDDEN,R+slot*0x8000,HIDDEN,h==0);
+                if h==0 {counter(REUSABLE).swap(slot+1);}
+            }
+        } else

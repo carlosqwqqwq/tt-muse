@@ -1,0 +1,9 @@
+// Bank zero holds all 53 short-prompt trace planes. Put its native
+// vocabulary shard above the activation workspace on that same bank.
+pub const fn draft_head(bank: u32) -> (u32, u32) {
+    if bank == 0 {
+        (0, 0xe8200000)
+    } else {
+        (bank, 0xda000000)
+    }
+}

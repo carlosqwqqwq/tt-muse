@@ -1,0 +1,34 @@
+/// Q arrives as contiguous FP32 rows. Multiply once by
+/// SCALE * LOG2_E = 0.088388346 * 1.44269504 = 0.12751743 so every
+/// panel consumes base-2 scores directly. Write BF16 faces at pitch
+/// 64 rows. For finite FP32 bit patterns unsigned fixed-point
+/// narrowing by 16 bits cannot saturate. VXRM=1 is round-to-nearest,
+/// ties-to-even, just like adding 0x7fff plus bit 16 then shifting.
+/// Restore the rounding CSR after the last row. TRISC2 owns v8..v15,
+/// v24..v27, ft0, vl and vtype under RV32IM with VLEN=128.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn pack_flash_q(q: u32, rows: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zicsr,+zve32f",
+            "fmv.w.x ft0,{scale}",
+            "csrrwi {saved},vxrm,1",
+            "2:", "mv {d},{dst}",
+            "3:", "vsetvli {tmp},zero,e16,m4,ta,ma",
+            "vle32.v v8,({src})",
+            // 32 FP32 lanes occupy EMUL=8: LMUL=8 with SEW=32.
+            "vsetvli {tmp},zero,e32,m8,ta,ma",
+            "vfmul.vf v8,v8,ft0",
+            "vsetvli {tmp},zero,e16,m4,ta,ma",
+            "vnclipu.wi v24,v8,16",
+            "vsetivli zero,16,e16,m2,ta,ma", "vse16.v v24,({d})", "add {d},{d},{stride}",
+            "vse16.v v26,({d})", "addi {src},{src},128", "add {d},{d},{stride}",
+            "andi {tmp},{src},511", "bnez {tmp},3b", "addi {dst},{dst},32",
+            "bne {src},{end},2b", "csrw vxrm,{saved}", ".option pop",
+            src=inout(reg)q=>_, dst=inout(reg)LEFT=>_, end=in(reg)q + rows * 512,
+            stride=in(reg)2048u32, scale=in(reg)0x3e0293eeu32,
+            d=out(reg)_, tmp=out(reg)_, saved=out(reg)_,
+        );
+    }
+}

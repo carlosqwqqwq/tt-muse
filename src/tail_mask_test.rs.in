@@ -1,0 +1,75 @@
+// TRISC2 comparison of the direct recurrence and BF16 scatter against
+// the original contiguous softmax and BF16 pack over every nonempty
+// 64-position interval. Use only local L1 and return the first error.
+pub fn tail_probe(t: u32) -> u32 {
+    let lo = t % 64;
+    let src = SCORES + 16;
+    let dst = P + 64;
+    let sentinel = 0x5aa5u16;
+    for pass in 0..4 {
+        let old = if pass % 2 == 0 {
+            f32::NEG_INFINITY
+        } else {
+            4.625
+        };
+        for hi in lo + 1..=64 {
+            let work = unsafe { region::<f32>(STATE, 64) };
+            for i in 0..64 {
+                let bits =
+                    ((i * 20177 + t * 98471 + pass * 177918 + hi * 87921) * 131) & 0x807fffff;
+                let bits =
+                    bits | (122 + ((i + pass * 2 + t) % 15)) << 23 | ((i + t + hi) % 2) << 31;
+                let x = f32::from_bits(bits);
+                let ptr = (src + i / 16 * 512 + i % 16 * 4) as *mut f32;
+                unsafe {
+                    ptr.write_volatile(x);
+                }
+                work[i as usize] = if lo <= i && i < hi { x } else { 0. };
+            }
+            for face in 0..4 {
+                unsafe {
+                    region::<u16>(dst + face * 2048 - 32, 48).fill(sentinel);
+                }
+            }
+            let valid = &mut work[lo as usize..hi as usize];
+            let mut want_max = old;
+            for x in valid.iter() {
+                let v = op::mul(*x, SCALE);
+                if op::less(want_max, v) {
+                    want_max = v;
+                }
+            }
+            let mut want_sum = 0.;
+            for x in valid {
+                let d = op::sub(op::mul(*x, SCALE), want_max);
+                *x = op::attention_exp::<true>(if op::less(d, -80.) { -80. } else { d });
+                want_sum = op::add(want_sum, *x);
+            }
+            let (got_max, got_sum) = unsafe { edge_row(src, dst, lo, hi - lo, old) };
+            let fail = 1 << 28 | pass << 24 | lo << 16 | hi << 8;
+            if got_max.to_bits() != want_max.to_bits() {
+                return fail | 1;
+            }
+            if got_sum.to_bits() != want_sum.to_bits() {
+                return fail | 2;
+            }
+            let packed = unsafe { region::<u16>(RESULT, 64) };
+            for (x, y) in work.iter().zip(packed.iter_mut()) {
+                let bits = x.to_bits();
+                *y = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
+            }
+            for face in 0..4 {
+                let row = unsafe { region::<u16>(dst + face * 2048 - 32, 48) };
+                if row[..16].iter().chain(&row[32..]).any(|&x| x != sentinel) {
+                    return fail | 3;
+                }
+                for j in 0..16 {
+                    if packed[face as usize * 16 + j] != row[16 + j] {
+                        return fail | (4 + face * 16 + j as u32);
+                    }
+                }
+            }
+        }
+    }
+    0
+}

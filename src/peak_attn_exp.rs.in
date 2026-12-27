@@ -1,0 +1,292 @@
+    // Load four uniform full-width constants via LReg0 into programmable
+    // LRegs 11..14. Register zero is reused by the max reduction.
+    #[inline(never)]
+    fn flash_constants(c: &[f32; 4]) {
+        for i in 0..4 {
+            imm(0, c[i as usize]);
+            op(0x910000b0 + (i << 4));
+            issue!(0x8f000000);
+        }
+    }
+
+    // Two independent column parities of each face travel through
+    // the same polynomial. Interleave the two chains so dependent FP
+    // instructions are two cycles apart without additional NOPs.
+    // L3,L5 are input then fraction. L4,L6 hold the biased exponents.
+    // L1,L2 become the two outputs, L0 keeps the running row sum.
+    // This 28-word replay requires the macro settings and high Dst
+    // rows initialized in block_exp. It cannot replace a GLU replay.
+    #[inline(never)]
+    fn record_flash_pair() {
+        // Issue the two score loads on consecutive clocks. Their
+        // subtractions read L7. Template 3 clamps L3 and L5 against
+        // L4 at t5 and t7, with t0 at the even load. The even LOG2_E
+        // multiply runs on the second clock of the odd comparison.
+        issue!(0x040001c3);
+        issue!(0x7140c2a0); // t2, L4 = -80
+        issue!(0x8603b932); issue!(0x8605b952);
+        issue!(0x71204b40); // t5, L2 = 12582912
+        issue!(0x7013e1c4); issue!(0x8f000000);
+        issue!(0x86031932); issue!(0x86051952); // multiply by log2(e)
+        issue!(0x850a3240); issue!(0x850a5260); // round using bias
+        issue!(0x850a4272); issue!(0x850a6212); // integer exponents
+        issue!(0x850a3732); issue!(0x850a5152); // reduce to [-0.5,0.5]
+        issue!(0x840c3d10); issue!(0x840c5d20); // c0 * x + c1
+        issue!(0x84013e10); issue!(0x84025e20); // c2
+        // Two 3-clock Horner steps overlap both parities. At +0
+        // load c3 or ln(2), at +1 issue the odd MAD, and at +2
+        // run the scheduled even MAD while shifting an exponent.
+        // L7 holds the first even result. L1 holds the second.
+        issue!(0x9373e1c1); issue!(0x84025720); issue!(0x7a017041);
+        issue!(0x9393e1c2); issue!(0x84025120); issue!(0x7a017061);
+        issue!(0x84025a20); issue!(0x84013a10); // 1
+        issue!(0x79000624); issue!(0x79000414); // scale the polynomials
+    }
+
+// As in packed_softmax, consume faces and lanes in their original order.
+// The SFPU now issues on TRISC0. Its UNPACR replay is rebuilt before PV.
+#[inline(never)]
+pub fn block_exp(rows: u32, ready: tt::Semaphore, ticket: u32, first: bool, last: bool) {
+    issue!(0xb2050000);
+    issue!(0x3700000f);
+    issue!(0x8a00300a);
+    // The QK and PV matrix paths do not touch SFPU. Keep L11..14
+    // and templates 1..3 throughout this job. The P pack needs only
+    // template 0 and macro slot 0 after each block.
+    if first {
+        flash_constants(&[0.088388346, 0.001339529, 0.00967076, 0.05550341]);
+        unsafe {
+            crate::tt_bare::tensix_seq!(
+                0x710a3000u32, 0x71088401u32, 0x91000010u32, 0x8f000000u32,
+                0x710a3000u32, 0x71088407u32, 0x91000020u32, 0x8f000000u32,
+                0x710a0041u32, 0x71089200u32, 0x91000030u32, 0x8f000000u32,
+                0x910d0051u32, 0x910e0061u32, 0x8f000000u32
+            );
+        }
+    }
+    // Keep beta in its own 128-row group before any TRISC2
+    // stores to that group. On Blackhole simultaneous clients writing
+    // different rows congruent modulo eight can lose a Dst valid bit.
+    issue!(0xb2010000);
+    // Dst[448..456) lies beyond all beta rows, even at 64 queries.
+    // Load these FP32 constants by address within the exponent replay.
+    imm(0, 0.24022212);
+    issue!(0x7204e1c0);
+    imm(0, core::f32::consts::LN_2);
+    issue!(0x7204e1c2);
+    imm(0, core::f32::consts::LOG2_E);
+    issue!(0x7204e1c4);
+    // Templates 0..2. Macro 0 subtracts the maximum in L7.
+    // Macros 1 and 2 schedule the even polynomial one issue later.
+    unsafe {
+        crate::tt_bare::tensix_seq!(
+            0x710a0702u32, 0x7108850au32, 0x91000000u32, 0x8f000000u32,
+            0x91842741u32, 0x91008771u32, 0x910f0081u32,
+            0x8f000000u32
+        );
+    }
+    // Reserve and clear all 64 beta rows even for narrower groups.
+    // A straight SFPU stream needs fewer clocks than an address loop.
+    unsafe {
+        crate::tt_bare::tensix_seq!(
+            0x71100000u32,
+            0x7214e180u32, 0x7214e184u32, 0x7214e188u32, 0x7214e18cu32,
+            0x7214e190u32, 0x7214e194u32, 0x7214e198u32, 0x7214e19cu32,
+            0x7214e1a0u32, 0x7214e1a4u32, 0x7214e1a8u32, 0x7214e1acu32,
+            0x7214e1b0u32, 0x7214e1b4u32, 0x7214e1b8u32, 0x7214e1bcu32
+        );
+    }
+    for g in 0..rows / 4 {
+        let r = g * 4;
+        let a = g / 2 * 32 + g % 2 * 4;
+        // Use a fixed base per group for both maximum reductions.
+        op(0xb2010000 + a);
+        if g == 0 {
+            // One initial load and seven load/swap pairs. Macro 3
+            // compares with L0 on the next clock, then writes L0 and
+            // the alternate scratch register while loading the other.
+            // One extra NOP retires the last L1 comparison. The whole
+            // maximum reduction uses 29 replay instructions.
+            issue!(0x040001d3);
+            issue!(0x7003e000);
+            unsafe {
+                crate::tt_bare::tensix_seq!(
+                    0x93d3e002u32, 0x8f000000u32, 0x93e3e008u32, 0x8f000000u32,
+                    0x93d3e00au32, 0x8f000000u32, 0x93e3e010u32, 0x8f000000u32,
+                    0x93d3e012u32, 0x8f000000u32, 0x93e3e018u32, 0x8f000000u32,
+                    0x93d3e01au32, 0x8f000000u32
+                );
+            }
+            // Every lane starts with its maximum over all faces.
+            // Rotate the evolving maximum by 1, 2, then 4 to cover
+            // all eight lanes with only three two-cycle comparisons.
+            // An explicit NOP avoids the implicit front-end stall.
+            issue!(0x8f000000);
+            macro_rules! flash_max {
+                ($lanes:literal) => {{
+                    issue!(0x94000033);
+                    if $lanes >= 2 { issue!(0x94000333); }
+                    if $lanes == 4 { issue!(0x94000333); issue!(0x94000333); }
+                    issue!(0x92000031); issue!(0x8f000000);
+                }};
+            }
+            flash_max!(1);
+            flash_max!(2);
+            flash_max!(4);
+        } else {
+            issue!(0x040001d0);
+        }
+        op(0x7204e000 + 256 + r - a);
+    }
+    // Publish every maximum as soon as the first pass retires.
+    // TRISC2 can now evaluate alpha and beta during exponentiation.
+    issue!(0xa28e0800);
+    drain();
+    ready.swap(ticket);
+    // The max loop released macro 3. Give the odd column parity an
+    // extra tick of delay between its subtraction and the clamp.
+    issue!(0x91842f71); issue!(0x8f000000);
+    issue!(0xb2010000);
+    for g in 0..rows / 4 {
+        let r = g * 4;
+        let a = g / 2 * 32 + g % 2 * 4;
+        macro_rules! pair {
+            ($face:literal) => {{
+                let d = a + $face * 8;
+                // The address low bit selects LReg 4..7 while bit one
+                // selects odd columns. SFPMUL reads each subtraction
+                // result two clocks or more after the scheduled MAD.
+                op(0x7073e000 + 256 + r);
+                op(0x9333e000 + d);
+                op(0x93d3e000 + d + 3);
+                if $face == 0 && d == 0 {
+                    record_flash_pair();
+                } else {
+                    issue!(0x040001c0);
+                }
+                // Preserve the full-width reduction order. The intervening
+                // stores fill the required latency between dependent adds.
+                if $face == 0 { issue!(0x7c000100); }
+                else { issue!(0x850a0100); }
+                op(0x7214e000 + d);
+                issue!(0x850a0200);
+                op(0x7224e000 + d + 2);
+            }}
+        }
+        pair!(0); pair!(1); pair!(2); pair!(3);
+        // While TRISC0 packs P, TRISC2 can finish sixteen horizontal
+        // sums for long histories where rescaling is rare.
+        if r >= 16 || !super::super::fpu_attn::split_sum(rows, ticket) {
+            issue!(0x7c000030);
+            unsafe { crate::tt_bare::tensix_seq!(repeat 7; 0x94000333u32, 0x850a0300u32) }
+            issue!(0x8f000000);
+        }
+        op(0x7204e000 + 320 + r);
+    }
+    issue!(0x91000081); issue!(0x8f000000);
+    // SFPCONFIG default constants before leaving attention.
+    if last {
+        for i in 11..15 { op(0x91000001 | (i << 4)); issue!(0x8f000000); }
+    }
+    issue!(0xa28e0800);
+    drain();
+    ready.swap(ticket + 1);
+}
+
+#[inline(never)]
+pub fn pack_flash_p(rows: u32) {
+    // For p = RN(beta * weight), BF16(p) = 65536*p - RN(65535*p)
+    // in FP32. The product by a power of two and the subtraction are
+    // exact. The rounded product sets the spacing to one BF16 unit.
+    // If p is a midpoint, its FP32 significand is even, so the bias
+    // preserves ties-to-even. See the exhaustive significand test.
+    const M: u32 = super::super::fpu_attn::P_MACRO;
+    unsafe {
+        crate::tt_bare::tensix_seq!(
+            0x710a0502u32, 0x71088402u32, 0x91000000u32, 0x8f000000u32,
+            0x710a0000u32 | (M & 0xffff), 0x71080000u32 | (M >> 16),
+            0x91000040u32, 0x8f000000u32, 0x910f0481u32, 0x8f000000u32
+        );
+    }
+    issue!(0x71204780); // L2 = 65536
+    issue!(0x717aff00); issue!(0x7178477f); // L7 = 65535
+    issue!(0x71600000);
+    for g in 0..rows / 4 {
+        let a = g / 2 * 32 + g % 2 * 4;
+        op(0xb2010000 + a);
+        op(0x7013e000 + 384 + g * 4 - a);
+        // Six SFPU instructions retire the previous quartet. At t24
+        // load beta for the new rows, at t25 form the last bias. Its
+        // scheduled MAD runs at t27 and the store on t29. The first
+        // iteration has L6 = 0 and no outstanding macro.
+        issue!(0x86076950);
+        issue!(0x94000133); issue!(0x8f000000);
+        issue!(0x92000131); issue!(0x8f000000);
+        // Duplicate the two adjacent values into the two-lane gaps.
+        issue!(0x94000133); issue!(0x94000333); issue!(0x92000131); issue!(0x8f000000);
+        // Issue one parity every three instructions. The four registers
+        // rotate through both parities twice. After each score load, the
+        // product executes at +2 and the rounded bias at +4 into L5.
+        // The scheduled MAD at +6 writes L16. The store at +8 uses L16
+        // and the original Dst address. The six final instructions
+        // supply the last bias and fully drain the scheduled stores.
+        if g == 0 {
+            issue!(0x04000183);
+            macro_rules! two_faces {
+                ($base:literal) => {
+                    unsafe { crate::tt_bare::tensix_seq!(
+                        0x9303e000u32 + $base, 0x86076950u32, 0x86010900u32,
+                        0x9333e002u32 + $base, 0x86070950u32, 0x86013930u32,
+                        0x9303e009u32 + $base, 0x86073950u32, 0x86014940u32,
+                        0x9323e00bu32 + $base, 0x86074950u32, 0x86016960u32
+                    ) }
+                };
+            }
+            two_faces!(0); two_faces!(16);
+        } else {
+            issue!(0x04000180);
+        }
+    }
+    issue!(0x8f000000); issue!(0x86076950);
+    unsafe { crate::tt_bare::tensix_seq!(repeat 4; 0x8f000000u32) }
+    issue!(0xb2010000);
+    issue!(0xa28e0800);
+    drain();
+    issue!(0x91000081);
+    issue!(0x8f000000);
+    // The four BF16 faces are contiguous. Keep a single PACR stream
+    // open until the final quartet. The next PV acquires its own
+    // packer registers only after ready publication and this drain.
+    let cfg = |index, word| unsafe { crate::tt_bare::tensix::cfg(index, word) };
+    cfg(70, 0x59);
+    cfg(69, 0x3d000 / 16 - 1);
+    cfg(13, super::super::fpu_attn::P_Z_STRIDE);
+    fence();
+    issue!(0x5e803c00);
+    // At each face, Y and Y_CR start at its first row and Z at zero.
+    // AddrMod 3 advances Y by four. AddrMod 2 resets Y from Y_CR and
+    // advances Z one 8-row strip. Neither changes the output stride.
+    issue!(0xb2280004);
+    issue!(0xb2271010);
+    for face in 0..4 {
+        issue!(0x5480000f);
+        op(0x50840000 + super::super::fpu_attn::pack_row(face, 0));
+        for _ in 0..super::super::fpu_attn::extra_strips(rows) {
+            unsafe { crate::tt_bare::tensix_seq!(repeat 2; 0x41018000u32, 0x41010000u32) }
+        }
+        issue!(0x41018000);
+        issue!(0x41010000);
+        issue!(0x41018000);
+        op(0x41000000 + u32::from(face == 3));
+    }
+    // Only wait on PACR. An unpacker may need its own SrcA/B slots.
+    issue!(0xa2420008);
+    issue!(0xb2280000);
+    issue!(0xb2270000);
+    drain();
+    cfg(13, 16384);
+    cfg(70, 1);
+    fence();
+    issue!(0xb2050004);
+    drain();
+}

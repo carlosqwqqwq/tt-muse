@@ -1,0 +1,88 @@
+    // Global workers handle the one or two mutable panels separately.
+    // On SWA the last split owns these panels. Each worker sees only
+    // this node and its ancestors, including across a 64-key boundary.
+    let packed = LONG && l % 4 == 3;
+    let lo = if packed { pos / 64 } else { lo };
+    let blocks = (pos + depth) / 64 + 1 - lo;
+    let parts = if packed { 1 } else { blocks.min(RANKS) };
+    if rank < parts {
+        if H == 0 && rank != 0 {
+            let q = f::Q + group * 8192;
+            transfer(t, q, root, q, 8192, false, One);
+        }
+        rendezvous();
+        if H != 1 {
+            let (start, stop) = batch_range(rank, parts, blocks);
+            let job = f::Job {
+                layer: l,
+                start: pos + depth,
+                tokens: 1,
+                first: (lo + start) * 64,
+                blocks: stop - start,
+                bank: unsafe { ((meta + 4) as *const u32).read_volatile() },
+                address: pos,
+                leader: 0,
+                rows: 1,
+                cols: 1,
+                partial: 1,
+                shards: 1,
+            };
+            unsafe { DECODE(t, job, group, ATTENTION_PHASES) }
+        }
+    }
+    team.sync();
+    // Copy the tail before packed_global reuses OUT and STATE. Its
+    // 64-row result occupies slot one after the tail in slot zero.
+    if rank < RANKS && H == 0 {
+        for i in 0..parts {
+            let peer = root + 2 * NODES * i;
+            transfer(t, f::MERGE + i * STRIDE, peer, f::OUT + first * 512, size, false, One);
+            transfer(t, f::MERGE_STATS + i * 192, peer, f::STATE, 192, false, One);
+        }
+    }
+    // INSERT_GLOBAL
+    if rank < RANKS {
+        rendezvous();
+        if H == 4 {
+            for h in first..end {
+                let a = Y + group * 8192 + h * 512;
+                let offset = (h - first) * 512;
+                let acc = f::MERGE + offset;
+                let stats = |i: u32| f::MERGE_STATS + i * 192 + h * 12;
+                let mut sum = data(stats(0), 3)[1];
+                if LONG {
+                    let stat = if packed { h / HEADS * 64 + owner * HEADS + h % HEADS } else { h };
+                    for i in 1..parts + packed as u32 {
+                        ops::residual_add(data(acc, 128), data(acc + i * STRIDE, 128));
+                        sum = ops::add(sum, data(f::MERGE_STATS + i * 192 + stat * 12, 3)[1]);
+                    }
+                } else {
+                    // Reproduce the B=1 pairwise split reduction, including
+                    // which product is fused in each FP32 weighted sum.
+                    let mut step = 1;
+                    while step < parts {
+                        let mut i = 0;
+                        while i + step < parts {
+                            unsafe {
+                                f::merge(
+                                    core::slice::from_raw_parts_mut(stats(i) as *mut f::Row, 1),
+                                    data(acc + i * STRIDE, 128),
+                                    core::slice::from_raw_parts(stats(i + step) as *const f::Row, 1),
+                                    data(acc + (i + step) * STRIDE, 128),
+                                );
+                            }
+                            i += 2 * step;
+                        }
+                        step *= 2;
+                    }
+                    sum = data(stats(0), 3)[1];
+                }
+                // Plain rounds the reciprocal and sigmoid separately.
+                data(0xd0000, 128).fill(1.);
+                ops::gate_output(data(0xd0000, 128), data(a + 18432, 128), 1.);
+                unsafe { ops::rvv::scale_gate_128(ops::div(1., sum), acc, 0xd0000) }
+                if NODES == 8 {
+                    data(a, 128).copy_from_slice(data(acc, 128));
+                }
+            }
+        }

@@ -1,0 +1,12 @@
+        // NCRISC is the sole client. Publish the destination last.
+        if !write && p >= 120 {
+            let bank = if p > 120 { p - 121 }
+                else if (META..INPUT).contains(&d) || d >= ACTIVATIONS { t % 8 }
+                else { 0 };
+            counter(0x1b740).swap(bank);
+            counter(0x1b780).swap(d);
+            counter(0x1b7c0).swap(n);
+            counter(0x1b700).swap(a);
+            while counter(0x1b700).load() != 0 {}
+            return;
+        }

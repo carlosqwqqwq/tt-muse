@@ -1,0 +1,206 @@
+// Physical BRISC is the sole NoC 0 issuer. The other four harts run
+// the existing coordinator (logical 0 on NCRISC) and three math roles.
+pub fn begin_ring<const H: u32, const HEAD: bool>(t: u32, single_window: bool) {
+    use super::direct_panel::RING_SLOTS;
+    if H == 0 {
+        counter(0x1b700).swap(0);
+        if HEAD { counter(0x1b840).swap(0); counter(0x1b880).swap(0); counter(0x1b8c0).swap(0); }
+        if !HEAD {
+            counter(0x1b800).swap(0);
+        }
+        counter(0x1b500).swap(0);
+        for a in [0x1b600, 0x1b640, 0x1b680, 0x1b6c0] {
+            counter(a).swap(0);
+        }
+        counter(0x1b540).swap(0);
+    }
+    join();
+    if H != 0 {
+        return;
+    }
+    let lane = t / 8;
+    unsafe {
+        tt::transfers_on(t, Zero, |q| {
+            // BRISC owns NoC 0. A full ring gives it time to serve
+            // the coordinator's synchronous metadata and KV requests.
+            let serve = |q: &mut tt::Transfers<'_>| {
+                let dst = counter(0x1b700).load();
+                if dst != 0 {
+                    let bytes = counter(0x1b7c0).load();
+                    let src =
+                        Dram::new(counter(0x1b740).load(), counter(0x1b780).load(), bytes).unwrap();
+                    let e = q.read(Zero, src, loc(dst, bytes)).unwrap();
+                    q.wait(e).unwrap();
+                    counter(0x1b700).swap(0);
+                }
+            };
+            let mut n = 0;
+            let mut read = |source: u32| {
+                // Service queued metadata even while the next slot is free.
+                serve(q);
+                let addr = super::direct_panel::resident(n % RING_SLOTS);
+                if n < RING_SLOTS {
+                    if HEAD {
+                        // Fill eight exponent words per branch before the
+                        // first use of each resident slot.
+                        for j in 0..64 {
+                            let dst = (addr - 2048 + j * 32) as *mut u32;
+                            dst.write_volatile(0x80808080);
+                            dst.add(1).write_volatile(0x80808080);
+                            dst.add(2).write_volatile(0x80808080);
+                            dst.add(3).write_volatile(0x80808080);
+                            dst.add(4).write_volatile(0x80808080);
+                            dst.add(5).write_volatile(0x80808080);
+                            dst.add(6).write_volatile(0x80808080);
+                            dst.add(7).write_volatile(0x80808080);
+                        }
+                    } else {
+                        for j in 0..512 {
+                            ((addr - 2048 + j * 4) as *mut u32).write_volatile(0x80808080);
+                        }
+                    }
+                } else {
+                    while counter(0x1b540).load() < n + 1 - RING_SLOTS {
+                        serve(q);
+                    }
+                }
+                let e = q
+                    .read(
+                        Zero,
+                        Dram::via(t % 8, t / 8 % 3, source, 18432).unwrap(),
+                        loc(addr, 18432),
+                    )
+                    .unwrap();
+                q.wait(e).unwrap();
+                n += 1;
+                counter(0x1b500).swap(n);
+            };
+            for l in 0..52 {
+                for p in 0..4 {
+                    let (rows, k) = shape(p << 26);
+                    let k = k / 512;
+                    if HEAD && k == 39 {
+                        // Two physical rows cover three lanes per bank.
+                        let start = lane / 3 * 8;
+                        let span = 8.min(39 - start);
+                        let cut = |r| r * 13 * span / 3;
+                        for j in cut(lane % 3)..cut(lane % 3 + 1) {
+                            let group = (j / span + lane / 3 * 5) % 13;
+                            read(weights(l, p) + (group * 39 + start + j % span) * 18432);
+                        }
+                    } else {
+                        let window = if !single_window && k == 39 { 13 } else { k };
+                        for start in (0..k).step_by(window as usize) {
+                            let total = rows / 512 * window;
+                            for i in lane * total / 15..(lane + 1) * total / 15 {
+                                let index = i / window * k + start + i % window;
+                                read(weights(l, p) + index * 18432);
+                            }
+                        }
+                    }
+                    // RING_PHASE
+                }
+            }
+            if HEAD {
+                for g in (lane..(3157 + 7 - t % 8) / 8).step_by(15) {
+                    for i in 0..13 {
+                        read(weights(52, 0) + (g * 13 + i) * 18432);
+                    }
+                }
+                // RING_HEAD
+            } else {
+                // Verify still needs the final post-norm weights after
+                // the final Down panel. NCRISC signals after its last IO.
+                while counter(0x1b800).load() == 0 {
+                    serve(q);
+                }
+            }
+        });
+    }
+}
+pub fn finish_ring() {
+    join()
+}
+
+#[inline(never)]
+fn ring_head<const H: u32, const WIDTH: u32>(team: &mut Team<WIDTH>, b: u32, dump: bool) -> u32 {
+    let t = team.t;
+    if t < b {
+        norm::<H, 2>(t, 208, Norm::Direct, Y, R);
+        if H == 0 {
+            for i in 0..13 {
+                send(t, Y + i * 2048, i, 0x30000 + t * 2048, 2048);
+            }
+        }
+    }
+    stage_x::<H, false, WIDTH>(team, b, 13);
+    if H == 0 && t == 0 {
+        broadcast(0xd0000, 13 * 16384);
+    }
+    team.sync();
+    let workers = tt::Barrier::new(counter(0x1b680), counter(0x1b6c0), 3).unwrap();
+    let best = 0x70000;
+    if H == 0 {
+        data(best, b * 16).fill(0.);
+    }
+    // NCRISC scans one native output while the TRISCs fill the other.
+    // Copy logits into token order only for callers that request them.
+    let mut y = 0x20000;
+    for j in (t / 8..(3157 + 7 - t % 8) / 8).step_by(15) {
+        if H >= 2 {
+            super::direct_panel::run_stream::<H, false, false>(
+                workers,
+                t,
+                0,
+                0xd0000,
+                y,
+                16,
+                13,
+                3,
+                128 + super::direct_panel::RING_SLOTS + 256 * (j >= 15) as u32,
+                counter(0x1b540).load(),
+            );
+        }
+        rendezvous();
+        let g = j * 8 + t % 8;
+        if H == 0 {
+            for c in 0..b {
+                let row = y + c / 8 * 2048 + c % 8 * 64;
+                unsafe {
+                    let p = (best + c * 64) as *mut u32;
+                    let mut top = (p.read_volatile(), p.add(1).read_volatile());
+                    for i in 0..64 {
+                        let bits =
+                            ((row + i / 16 * 512 + i % 16 * 4) as *const u32).read_volatile();
+                        if dump {
+                            ((0x30000 + c * 256 + i * 4) as *mut u32).write_volatile(bits);
+                        }
+                        top = top.max(batch_best(bits, g * 64 + i));
+                    }
+                    p.write_volatile(top.0);
+                    p.add(1).write_volatile(top.1);
+                }
+            }
+        }
+        y ^= 0x4000;
+        if H == 0 && dump {
+            for c in 0..b {
+                io(
+                    t,
+                    0x30000 + c * 256,
+                    LOGITS + c * 808192 + g * 256,
+                    256,
+                    true,
+                );
+            }
+        }
+    }
+    rendezvous();
+    if H == 0 {
+        for c in 0..b {
+            send(t, best + c * 64, c + 1, 0x80000 + t * 64, 64);
+        }
+    }
+    team.sync();
+    reduce(0x80000, 120).1
+}

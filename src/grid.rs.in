@@ -1,0 +1,98 @@
+// The producer in ring.rs.in uses the same linear cuts. For Down,
+// rotate group IDs by five per band so the two cut groups (4, 8)
+// have distinct owners across all five bands. A tail uses inbox 5.
+#[inline(never)]
+fn grid_project<const H: u32>(t: u32, count: u32, k: u32, length: u32, pitch: u32) {
+    let lane = t / 8;
+    let grid = k == 39;
+    let paired = count == 78;
+    let span = if grid { 8.min(39 - lane / 3 * 8) } else { k };
+    let total = count * span;
+    let first = if grid {
+        lane % 3 * total / 3
+    } else {
+        lane * total / 15
+    };
+    let end = if grid {
+        (lane % 3 + 1) * total / 3
+    } else {
+        (lane + 1) * total / 15
+    };
+    let mut p = first;
+    let mut y = 0x20000;
+    while p < end {
+        let g = p / span;
+        let i = p % span;
+        let n = (end - p).min(span - i);
+        if H != 0 {
+            let workers = tt::Barrier::new(counter(0x1b680), counter(0x1b6c0), 3).unwrap();
+            let serial = counter(0x1b540).load();
+            let mode = 128 + super::direct_panel::RING_SLOTS + 256 * (p != first) as u32;
+            let x = 0x88000 + i * pitch * 1024;
+            let phases = if paired || grid { 2 } else { 3 };
+            super::direct_panel::run_stream::<H, false, false>(
+                workers, t, 0, x, y, pitch, n, phases, mode, serial,
+            );
+        }
+        rendezvous();
+        if H == 0 {
+            let owner = if grid {
+                (g + lane / 3 * 5) % 13
+            } else if paired {
+                g % 13
+            } else {
+                g % 15
+            };
+            let s = if paired {
+                g % 39 / 13 * 2 + g / 39
+            } else {
+                g / 15
+            };
+            let r = if grid {
+                if i == 0 { lane / 3 } else { 5 }
+            } else {
+                lane - ((g * span + 1) * 15 - 1) / total
+            };
+            let dst = if grid {
+                0x50000 + r * 16384
+            } else if r == 0 {
+                0x50000 + s * 16384
+            } else {
+                0x70000 + (s + r - 1) * 16384
+            };
+            // The inbox stride is 16 KiB, but pack_rows writes 16 x 64 FP32.
+            send(t, y, owner * 8 + t % 8, dst, length);
+            arrive(t,owner*8+t%8,0x1b840);
+        }
+        y ^= 0x4000;
+        p += n;
+    }
+    // Each cut group contributes once for every intersecting lane.
+    // The next Stage X release separates successive uses of this counter.
+    if H == 4 {
+        let arrivals: &[u8;15] = match count {
+            17 => &[3,3,2,2,2,2,2,2,1,1,2,2,2,2,2],
+            78 => &[6,6,9,6,6,9,6,9,6,6,9,6,6,0,0],
+            _ if grid => &[6,6,6,5,6,6,6,5,6,6,6,6,5,0,0],
+            _ => &[2,2,2,2,2,2,2,2,2,2,2,2,2,0,0],
+        };
+        let received = counter(0x1b840);
+        received.wait(arrivals[lane as usize] as u32);
+        received.swap(0);
+    }
+}
+
+#[inline(never)]
+fn arrive(t:u32, owner:u32, addr:u32) {
+    unsafe {
+        network::<2,_>(t, |q| {
+            let dest = Peer::new(owner,loc(addr,64)).unwrap();
+            q.notify(One,dest,loc(0x1c0c0,64)).unwrap();
+        });
+    }
+}
+
+#[inline(never)]
+fn panel_workers() -> tt::Barrier {
+    tt::Barrier::new(counter(0x1b680), counter(0x1b6c0), 3).unwrap()
+}

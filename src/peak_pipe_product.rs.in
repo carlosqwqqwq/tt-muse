@@ -1,0 +1,161 @@
+    // Cold QK initializes both input formats and T1's MVMUL replay.
+    // Its unpack uses ADC 0 for X/Y. Warm products keep that ADC and
+    // take Z/W from T1, as required by multi-context UNPACR with
+    // ContextADC=0. T0 touches no unpacker counters until final retire.
+    #[inline(always)]
+    pub fn pipe_prepare(fmt: u32) {
+        unsafe {
+            crate::tt_bare::tensix_seq!(
+                0xb2050004u32, 0xb2060000u32, 0xb2290000u32,
+                0x5e2ffc00u32, 0x5e4ffc00u32,
+            );
+        }
+        drain();
+        // The cold T1 MOP and its trailing C4 post have retired.
+        // Retain template 1's MVMUL replay and fidelity words. Two
+        // outer iterations each emit one complete operand consumer
+        // followed by the next pair of source unpacks. Configuration
+        // remains private to T1, fixed through the last high PV.
+        unsafe {
+            (0xffb80000u32 as *mut u32).write_volatile(2);
+            (0xffb80004u32 as *mut u32).write_volatile(2 - (fmt & 1));
+            (0xffb8000cu32 as *mut u32).write_volatile(0x420080c1);
+            (0xffb80010u32 as *mut u32).write_volatile(0x428080c1);
+        }
+        fence();
+    }
+
+    #[inline(always)]
+    pub fn pipe_finish() {
+        issue!(0xb2050000);
+        drain();
+    }
+
+    // The previous C1+C2+C4 and its post have completed. Only
+    // T1 reads these UNPACR controls. PACR uses THCON REG1,
+    // disjoint from REG0 (shapes) and REG3 (operand addresses).
+    // This writes no L1 data and reads no source or Dst bank.
+    #[inline(always)]
+    pub fn pipe_setup(right: u32, pv: bool, fmt: u32) {
+        use super::super::fpu_attn::{LEFT, P};
+        let height = fmt >> 16;
+        if pv {
+            direct_cfg(65, 0x40040);
+            direct_cfg(113, (4 << 16) | height * 8);
+            direct_cfg(124, P / 16 - 1);
+        } else {
+            direct_cfg(65, 0x80040);
+            direct_cfg(113, 0x80040);
+            direct_cfg(124, LEFT / 16 - 1);
+        }
+        direct_cfg(76, right / 16 - 1);
+        fence();
+    }
+
+    // Called only after the preceding product has been released.
+    // The second software wait still precedes every Dst operation.
+    #[inline(always)]
+    pub fn pipe_claim(bank: u32) {
+        unsafe { crate::tt_bare::tensix_seq!(0xa6010009u32,0xa5000008u32); }
+        op(0xb2010000 + bank);
+    }
+
+    // The panel order is U0 U1 M0 U2 M1 U3 ... M(n-2) M(n-1).
+    // U is a pair of unpacks, M consumes and releases both banks for
+    // that panel. T1 never waits on a third occupied source bank.
+    // It keeps its own MVMUL replay across all three products.
+    #[inline(always)]
+    pub fn pipe_product(pv: bool, fmt: u32, bank: u32,
+                        zero: tt::Semaphore, ticket: u32) {
+        use super::super::fpu_attn::flash_mop;
+        let height = fmt >> 16;
+        let replay = flash_mop(height, fmt);
+        let last = 32 * (height - 1) + 24;
+        op(0x10140000 + (bank >> 8));
+        // ZEROACC can destroy a concurrent SFPSTORE valid bit even
+        // in the opposite half. Publish only after Manual TTSync.
+        drain();
+        zero.swap(ticket);
+        unsafe { crate::tt_bare::tensix_seq!(
+            0x5160000bu32,0x5460000fu32,
+            0x420080c1u32,0x428080c1u32,0x420080c1u32,0x428080c1u32,
+        ); }
+        // U0 U1 are already queued. Each MOP emits two M U
+        // groups. The two final M consumers have no trailing U.
+        issue!(0x01800000);
+        if !pv {
+            unsafe { crate::tt_bare::tensix_seq!(0x01800000u32,0x01800000u32); }
+        }
+        for _ in 0..2 {
+            op(replay);
+            if fmt & 1 == 0 {
+                op(0x2600c000 + last);
+                op(replay);
+                op(0x26c00000 + last);
+            }
+        }
+        unsafe { crate::tt_bare::tensix_seq!(0xa2210010u32,0xa4000004u32); }
+        drain();
+    }
+
+    // Private T2 replay of four ordinary PACRs. Both caller lengths
+    // are multiples of four. Keep Y and the terminal flag outside.
+    #[inline(never)]
+    fn pipe_rows(packs: u32, bank: u32, first: u32) {
+        op(0x5480000f + (bank >> 2));
+        issue!(0xb2280004);
+        op(0x50840000 + first);
+        // packs is 8, 12, 32 or 48. The fourth PACR of the last
+        // group is the only one that sets the completion flag.
+        issue!(0x04000043);
+        unsafe { crate::tt_bare::tensix_seq!(repeat 4; 0x41018000u32); }
+        for _ in 2..packs / 4 { issue!(0x04000040); }
+        unsafe { crate::tt_bare::tensix_seq!(
+            0x04000030u32,0x41018001u32,0xa2420008u32,0xb2280000u32,
+        ); }
+        // The caller must drain before changing THCON, writing Dst
+        // or reading the bytes packed into L1.
+    }
+
+    // T2 acquires the completed product before changing THCON.
+    // Low and high PV share one Dst bank and use distinct L1 addresses.
+    // T1 waits for explicit retirement before clearing this bank again.
+    #[inline(never)]
+    pub fn pipe_acquire(rows: u32, bank: u32, target: u32, accumulate: bool) {
+        unsafe { crate::tt_bare::tensix_seq!(0xa6010005u32,0xa5000004u32); }
+        drain();
+        if target != 0 {
+            direct_cfg(69, target / 16 - 1);
+            direct_cfg(71, (accumulate as u32) << 19);
+            fence();
+            pipe_rows(rows, bank, 0);
+            if target == super::super::fpu_attn::Q + 16384 { return; }
+        }
+        pipe_release(target != 0);
+    }
+
+    #[inline(never)]
+    pub fn pipe_release(packed: bool) {
+        if packed {
+            drain();
+            direct_cfg(71, 0);
+            fence();
+        }
+        op(0xa4000008);
+        drain();
+    }
+
+    // The packer is idle between previous PV and the next P.
+    // Copy statistics in full precision through the standard 32-bit
+    // PACR layout. Eight to twelve 4-row instructions start at Y=192.
+    // The previous PV packs are complete before reusing this packer.
+    #[inline(always)]
+    pub fn copy_stats(rows: u32, bank: u32) {
+        use super::super::fpu_attn::OUT;
+        direct_cfg(13, 16384);
+        direct_cfg(69, (OUT + 4096) / 16 - 1);
+        fence();
+        issue!(0x5e803c00);
+        pipe_rows(rows / 4, bank, 192);
+        drain();
+    }

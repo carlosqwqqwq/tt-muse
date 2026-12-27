@@ -1,0 +1,103 @@
+    // Reproduce ondevice_attn::sincos(div(pos, divisor)) in four
+    // groups of 16 lanes. Keep the reciprocal correction, both FMAs
+    // in Cody-Waite reduction and the two Horner chains in order.
+    #[inline(never)]
+    fn flash_angles(pos: u32, div: u32) {
+        const K: [f32; 15] = [
+            1., core::f32::consts::FRAC_2_PI, 12582912.,
+            core::f32::consts::FRAC_PI_2, 4.371139e-8,
+            1. / 362880., 1. / 40320., 1. / 5040., 1. / 720.,
+            1. / 120., 1. / 24., 1. / 6., 0.5, 1., 1.,
+        ];
+        unsafe {
+            core::arch::asm!(
+                ".option push", ".option arch,+f,+zve32f",
+                "fmv.w.x ft0,{pos}", "flw ft1,0({k})", "flw ft2,4({k})",
+                "flw ft3,8({k})", "flw ft4,12({k})", "flw ft5,16({k})",
+                "vsetivli zero,16,e32,m4,ta,ma",
+                "2:", "vle32.v v4,({div})", "vrsub.vx v8,v4,{bias}",
+                "li {n},4", "3:", "vfmv.v.f v12,ft1", "vfnmsac.vv v12,v4,v8",
+                "vfmacc.vv v8,v12,v8", "addi {n},{n},-1", "bnez {n},3b",
+                "vfmul.vf v12,v8,ft0", "vfmv.v.f v16,ft0",
+                "vfnmsac.vv v16,v12,v4", "vfmacc.vv v12,v8,v16",
+                "vfmul.vf v8,v12,ft2", "vfadd.vf v8,v8,ft3", "vfsub.vf v4,v8,ft3",
+                "vfnmsac.vf v12,ft4,v4", "vfmacc.vf v12,ft5,v4",
+                "vfneg.v v4,v12", "vfmul.vv v4,v4,v12",
+                "flw ft6,20({k})", "flw ft7,24({k})",
+                "vfmv.v.f v16,ft6", "vfmv.v.f v20,ft7",
+                "addi {p},{k},28", "li {n},4", "4:",
+                "flw ft6,0({p})", "flw ft7,4({p})",
+                "vfmv.v.f v24,ft6", "vfmv.v.f v28,ft7",
+                "vfmadd.vv v16,v4,v24", "vfmadd.vv v20,v4,v28",
+                "addi {p},{p},8", "addi {n},{n},-1", "bnez {n},4b",
+                "vfmul.vv v16,v16,v12", "vand.vi v4,v8,1", "vmsne.vi v0,v4,0",
+                "vmerge.vvm v24,v16,v20,v0", "vmerge.vvm v28,v20,v16,v0",
+                "vsrl.vi v12,v8,1", "vxor.vv v16,v12,v8",
+                "vsll.vi v12,v12,31", "vsll.vi v16,v16,31",
+                "vxor.vv v24,v24,v12", "vxor.vv v28,v28,v16",
+                "vse32.v v24,({s})", "vse32.v v28,({c})",
+                "addi {div},{div},64", "addi {s},{s},64", "addi {c},{c},64",
+                "bne {div},{end},2b", ".option pop",
+                pos=in(reg)(pos as f32).to_bits(), k=in(reg)K.as_ptr(), n=out(reg)_, p=out(reg)_,
+                bias=in(reg)0x7ef311c3u32, div=inout(reg)div=>_, end=in(reg)div+256,
+                s=inout(reg)0x3f000u32=>_, c=inout(reg)0x3f100u32=>_,
+            );
+        }
+    }
+
+    // Scale both halves by inverse RMS, multiply queries by 3.87,
+    // then rotate. No multiply/add contraction in these two rotations.
+    #[inline(never)]
+    fn flash_head(addr: u32, inv: f32, query: bool, rot: bool) {
+        unsafe {
+            core::arch::asm!(
+                ".option push", ".option arch,+f,+zve32f",
+                "fmv.w.x ft0,{inv}", "fmv.w.x ft1,{qscale}",
+                "vsetivli zero,16,e32,m4,ta,ma", "2:",
+                "vle32.v v0,({x})", "vle32.v v4,({y})",
+                "vfmul.vf v0,v0,ft0", "vfmul.vf v4,v4,ft0",
+                "vfmul.vf v0,v0,ft1", "vfmul.vf v4,v4,ft1",
+                "beqz {rot},3f",
+                "vle32.v v8,({s})", "vle32.v v12,({c})",
+                "vfmul.vv v16,v0,v12", "vfmul.vv v20,v4,v8",
+                "vfmul.vv v24,v0,v8", "vfmul.vv v28,v4,v12",
+                "vfsub.vv v0,v16,v20", "vfadd.vv v4,v24,v28",
+                "3:", "vse32.v v0,({x})", "vse32.v v4,({y})",
+                "addi {x},{x},64", "addi {y},{y},64",
+                "addi {s},{s},64", "addi {c},{c},64", "bne {x},{end},2b", ".option pop",
+                inv=in(reg)inv.to_bits(), qscale=in(reg)if query { 3.87f32 } else { 1. }.to_bits(),
+                rot=in(reg)rot as u32, x=inout(reg)addr=>_, y=inout(reg)addr+256=>_,
+                end=in(reg)addr+256, s=inout(reg)0x3f000u32=>_, c=inout(reg)0x3f100u32=>_,
+            );
+        }
+    }
+    // 34 independent square sums share the 128-channel scaleless RMS
+    // calculation. Division by 128 is an exact exponent shift here.
+    // The last reciprocal update is the rounding correction in div(1,x).
+    // Scratch 0x20600..0x20688 follows DIV and precedes the first Q slot.
+    #[inline(never)]
+    fn flash_inverse() {
+        unsafe {
+            core::arch::asm!(
+                ".option push", ".option arch,+f,+zve32f",
+                "fmv.w.x ft0,{scale}", "fmv.w.x ft1,{eps}",
+                "fmv.w.x ft2,{half}", "fmv.w.x ft3,{onehalf}", "fmv.w.x ft4,{one}",
+                "2:", "vsetvli {vl},{n},e32,m4,ta,ma", "vle32.v v4,({s})",
+                "vfmul.vf v4,v4,ft0", "vfadd.vf v4,v4,ft1",
+                "vsrl.vi v8,v4,1", "vrsub.vx v8,v8,{root}",
+                "vfmul.vf v12,v4,ft2",
+                "li {count},4", "3:", "vfmul.vv v16,v8,v8", "vfmv.v.f v20,ft3",
+                "vfnmsac.vv v20,v16,v12", "vfmul.vv v8,v8,v20", "addi {count},{count},-1", "bnez {count},3b",
+                "vfmul.vv v16,v8,v4", "vfmul.vf v8,v8,ft2", "vfnmsac.vv v4,v16,v16",
+                "vfmacc.vv v16,v8,v4", "vrsub.vx v8,v16,{div}",
+                "li {count},5", "4:", "vfmv.v.f v12,ft4", "vfnmsac.vv v12,v8,v16",
+                "vfmacc.vv v8,v8,v12", "addi {count},{count},-1", "bnez {count},4b", "vse32.v v8,({s})",
+                "sub {n},{n},{vl}", "slli {vl},{vl},2", "add {s},{s},{vl}",
+                "bnez {n},2b", ".option pop",
+                scale=in(reg)(1.0f32/128.).to_bits(), eps=in(reg)1e-5f32.to_bits(),
+                half=in(reg)0.5f32.to_bits(), onehalf=in(reg)1.5f32.to_bits(),
+                one=in(reg)1f32.to_bits(), root=in(reg)0x5f375a86u32, div=in(reg)0x7ef311c3u32,
+                s=inout(reg)0x20600u32=>_, n=inout(reg)34u32=>_, vl=out(reg)_, count=out(reg)_,
+            );
+        }
+    }

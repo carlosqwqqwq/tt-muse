@@ -1,0 +1,47 @@
+#[inline(always)]
+pub fn pack_flash_p(rows: u32, bank: u32, zero: tt::Semaphore, guard: tt::Semaphore, tag: u32) {
+    // One-pass softmax has beta == 1 and the exponent pass already
+    // rounded P to BF16 precision (or left FP32 for truncation).
+    // Only the hardware PACR FP32-to-BF16 conversion remains.
+    let cfg = |index, word| unsafe { crate::tt_bare::tensix::cfg(index, word) };
+    guard.wait(tag + 3);
+    cfg(70, 0x59);
+    cfg(69, 0x3d000 / 16 - 1);
+    cfg(13, (16384 << 16) | super::super::fpu_attn::P_Z_STRIDE);
+    fence();
+    issue!(0x5e803c00);
+    // W selects the 16 KiB half. Z starts at zero, Y at the first face row.
+    // AddrMod 3 advances Y by four. AddrMod 2 resets Y from Y_CR and
+    // advances Z one 8-row strip. Neither changes the output stride.
+    issue!(0xb2280004);
+    issue!(0xb2271010);
+    for face in 0..4 {
+        op(0x5480000f + (bank << 1));
+        op(0x50840000 + super::super::fpu_attn::pack_row(face, 0));
+        // Reuse the first face's PACR prefix. The last PACR,
+        // including its final completion flag, stays outside REPLAY.
+        let repeat = 0x04000000 + ((rows / 4 - 1) << 4);
+        if face == 0 {
+            op(repeat + 3);
+            for _ in 0..super::super::fpu_attn::extra_strips(rows) {
+                unsafe { crate::tt_bare::tensix_seq!(repeat 2; 0x41018000u32, 0x41010000u32) }
+            }
+            issue!(0x41018000);
+            issue!(0x41010000);
+            issue!(0x41018000);
+        } else {
+            op(repeat);
+        }
+        op(0x41000000 + u32::from(face == 3));
+    }
+    // Only wait on PACR. An unpacker may need its own SrcA/B slots.
+    issue!(0xa2420008);
+    issue!(0xb2280000);
+    issue!(0xb2270000);
+    drain();
+    cfg(13, 16384);
+    cfg(70, 1);
+    fence();
+    issue!(0xb2050004);
+    drain();
+}

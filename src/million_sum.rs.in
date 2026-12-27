@@ -1,0 +1,21 @@
+// T0 finishes all eight lanes on SFPU before PACR copies statistics.
+// Read just the odd-column result once and update the online denominator.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn sum_flash(chunk: u32, _split: bool, _both: bool) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v24,({sum}),{ds}",
+            "vle32.v v20,({s})", "vle32.v v4,({a})", "vle32.v v12,({beta})",
+            "vfmul.vv v24,v24,v12", "vfmacc.vv v24,v20,v4", "vse32.v v24,({s})",
+            "fence rw,rw", ".option pop",
+            s=in(reg)STATE + stat_offset(chunk*16,1), a=in(reg)STATE + stat_offset(chunk*16,2),
+            sum=in(reg)OUT + 4100 + chunk * 1024,
+            beta=in(reg)STATE + stat_offset(chunk*16,3),
+            ds=in(reg)64,
+        );
+    }
+}
+

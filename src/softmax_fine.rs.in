@@ -1,0 +1,41 @@
+    if first {
+        flash_constants(&[6.226, 256., 32500.818, -2.97]);
+        // Templates 1..3: MAD, FP32 -> unsigned 16, shift left 15.
+        // Slot zero schedules these at +1, +3, +6 SFPU ticks.
+        for (i, word) in [0x840c0d00u32, 0x8e000006, 0x7a00f001, 0x001685af].iter().enumerate() {
+            op(0x710a0000 | (word & 65535));
+            op(0x71080000 | (word >> 16));
+            op(0x91000010 + (i as u32)*16);
+            issue!(0x8f000000);
+        }
+    }
+    issue!(0x910f0081);
+    issue!(0x8f000000);
+    done.swap(tag + 1);
+    if !first { zero.wait(tag + 1); }
+    for g in 0..rows / 4 {
+        let r = g * 4;
+        let a = g / 2 * 32 + g % 2 * 4;
+        op(0xb2010000 + bank + a);
+        // Each six-word period issues a new load macro, extracts the
+        // prior mantissa M, then interleaves M + u and (M + u)M + v
+        // with multiply/store for the vector two periods behind.
+        // Four registers rotate over Dst offsets 0,2,8,10,16,18,24,26.
+        // The first two periods fill and the last two drain the pipeline.
+        unsafe { crate::tt_bare::tensix_seq!(
+            0x9303e000u32, 0x8f000000u32, 0x8f000000u32, 0x8f000000u32, 0x8f000000u32, 0x8f000000u32,
+            0x9313e002u32, 0x8207f041u32, 0x850a4e50u32, 0x8f000000u32, 0x84054b50u32, 0x8f000000u32,
+            0x9323e008u32, 0x8207f141u32, 0x850a4e60u32, 0x86005900u32, 0x84064b60u32, 0x7204e000u32,
+            0x9333e00au32, 0x8207f241u32, 0x850a4e50u32, 0x86016910u32, 0x84054b50u32, 0x7214e002u32,
+            0x9303e010u32, 0x8207f341u32, 0x850a4e60u32, 0x86025920u32, 0x84064b60u32, 0x7224e008u32,
+            0x9313e012u32, 0x8207f041u32, 0x850a4e50u32, 0x86036930u32, 0x84054b50u32, 0x7234e00au32,
+            0x9323e018u32, 0x8207f141u32, 0x850a4e60u32, 0x86005900u32, 0x84064b60u32, 0x7204e010u32,
+            0x9333e01au32, 0x8207f241u32, 0x850a4e50u32, 0x86016910u32, 0x84054b50u32, 0x7214e012u32,
+            0x8f000000u32, 0x8207f341u32, 0x850a4e60u32, 0x86025920u32, 0x84064b60u32, 0x7224e018u32,
+            0x8f000000u32, 0x8f000000u32, 0x8f000000u32, 0x86036930u32, 0x8f000000u32, 0x7234e01au32,
+            // Sum stored FP32 values in face/parity order.
+            0x8f000000u32, 0x8f000000u32, 0x7003e000u32, 0x7013e002u32, 0x850a0100u32, 0x7013e008u32,
+            0x850a0100u32, 0x7013e00au32, 0x850a0100u32, 0x7013e010u32, 0x850a0100u32, 0x7013e012u32,
+            0x850a0100u32, 0x7013e018u32, 0x850a0100u32, 0x7013e01au32, 0x850a0100u32, 0x8f000000u32
+        ) }
+        op(0xb2010000 + bank);

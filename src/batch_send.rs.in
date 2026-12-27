@@ -1,0 +1,30 @@
+// One acknowledged L1 packet. Match scatter_rows' NoC 1 command buffer
+// and transaction ID. The caller always owns the only issuer on this NIU.
+#[inline(never)]
+pub fn send(t: u32, a: u32, p: u32, d: u32, n: u32) {
+    let xy = |tile: u32| (tile % 12 + if tile % 12 < 7 { 1 } else { 3 }) | ((tile / 12 + 2) << 6);
+    let cmd = 0xffb30800u32;
+    let set = |off: u32, v: u32| unsafe { crate::tt_bare::dataflow::write_command(cmd, off, v) };
+    let drain = || unsafe { while ((cmd - 0x5bc) as *const u32).read_volatile() & 255 != 0 {} };
+    if n > 16384 {
+        transfer(t, a, p, d, n, true, One);
+        return;
+    }
+    crate::tt_bare::fence();
+    drain();
+    set(0, a);
+    set(4, 0);
+    set(8, xy(t));
+    set(12, d);
+    set(16, 0);
+    set(20, xy(p));
+    set(24, 1 << 10);
+    set(28, 0x12);
+    set(32, n);
+    set(36, 0);
+    crate::tt_bare::fence();
+    set(64, 1);
+    unsafe { while ((cmd + 64) as *const u32).read_volatile() != 0 {} }
+    drain();
+    crate::tt_bare::fence();
+}

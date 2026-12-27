@@ -1,0 +1,47 @@
+/// Streaming equivalent of tt_bare::rvv::softmax_prefill. Its fixed
+/// 64-row interface cannot consume a 16-row slice while the other rows
+/// are still being produced by SFPU. Each call owns 16 maxima, sums
+/// and running maxima. Scores and maxima are already in base-2 units
+/// because pack_flash_q pre-scaled Q by SCALE * LOG2_E. The four dense
+/// arrays stay live until the wave finishes. Beta stays in L1 through
+/// T0's final exponentiation pass. TRISC2 owns ft1, ft4..ft6, v0..v27,
+/// vl and vtype under the RV32IM ABI.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn state_flash(chunk: u32, bank: u32) {
+    // Interpolate 2^r at 0, +/-0.25 and +/-0.5. No conversion
+    // to natural logarithms. The constant term preserves 2^0 exactly.
+    const C: [f32; 7] = [12582912., -116., 1., 0.009666373694936206, 0.05592203567218412, 0.24022409369555162, 0.6931262722685015];
+    let changed: u32;
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "flw ft1,0({c})", "flw ft4,4({c})", "flw ft5,8({c})",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v4,({d}),{ds}", "vle32.v v8,({s})",
+            // Base-2 difference, comparison and running maximum.
+            "vfsub.vv v12,v4,v8", "vmflt.vv v0,v4,v8",
+            "vfmax.vv v4,v4,v8", "vse32.v v4,({s})",
+            // z = max(-|d|, -116), then 2^z via 2^k * 2^(z-k).
+            "vfabs.v v12,v12", "vfneg.v v12,v12", "vfmax.vf v12,v12,ft4",
+            "vfadd.vf v16,v12,ft1", "vsll.vi v20,v16,23",
+            "vfsub.vf v16,v16,ft1", "vfsub.vv v12,v12,v16",
+            "flw ft6,12({c})", "vfmv.v.f v16,ft6",
+            ".set pf_coeff,16", ".rept 3", "flw ft6,pf_coeff({c})", "vfmv.v.f v24,ft6",
+            "vfmadd.vv v16,v12,v24", ".set pf_coeff,pf_coeff+4", ".endr",
+            "vfmv.v.f v8,ft5", "vfmadd.vv v16,v12,v8",
+            "vadd.vv v16,v16,v20",
+            "vmerge.vvm v12,v8,v16,v0", "vmerge.vvm v4,v16,v8,v0",
+            "addi {s},{s},512", "vse32.v v4,({s})",
+            "addi {s},{s},256", "vse32.v v12,({s})",
+            "vmfne.vf v0,v4,ft5", "vmv.x.s {changed},v0", "fence rw,rw", ".option pop",
+            changed=lateout(reg)changed,
+            c=in(reg)C.as_ptr(), ds=in(reg)64,
+            d=in(reg)0xffbdb000u32 + bank * 64 + chunk * 1024,
+            s=inout(reg)STATE + stat_offset(chunk*16,0)=>_,
+        );
+        // OUT is unused until finish_flash, after the last rescale.
+        ((OUT + chunk * 2) as *mut u16).write(changed as u16);
+    }
+}
+

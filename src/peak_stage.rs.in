@@ -1,0 +1,22 @@
+    #[inline(never)]
+    pub(crate) fn stage_x<const H: u32, const WIDE:bool,const WIDTH:u32>(
+        team:&mut Team<WIDTH>, _b:u32, count:u32,
+    ) {
+        use super::super::peak_x;
+        let t=team.t;
+        if (!OVERLAP_X && count==13) || (!DIRECT_O && count==8) {
+            if H<2 { peak_x::route(t,H,count,7,0); }
+            team.sync();
+        }
+        if t<8*count {
+            for page in 0..4 {
+                let src=if DIRECT_O && count==8 {peak_x::O_SCRATCH}else{0x20000}+page*32768;
+                if H==2 { hw_nvfp4::load_pair(src,src+16384); }
+                rendezvous();
+                if H==4 { peak_x::pack_tile(0x90000+page*512,peak_x::bias_on_pack(EARLY_X,count)); }
+                rendezvous();
+            }
+            if H<2 { peak_x::gather(t,H,count,if count==8 {6}else{9}); }
+        }
+        team.sync();
+    }

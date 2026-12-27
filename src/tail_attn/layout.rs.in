@@ -1,0 +1,75 @@
+// Each of the two 128-token waves owns two 32 KiB pages from the
+// initial scatter until its final gate. The largest page ends at 0x85000.
+// KV gather [0x60000,0x64000), compressor [0x68000,0x69100) and writer
+// [0x70000,0x74400) stay live while the query waves are in flight.
+#[inline(always)]
+pub fn query_buffers(wave: u32) -> (u32, u32) {
+    match wave {
+        0 => (0x21000, 0x29000),
+        _ => (0x75000, 0x7d000),
+    }
+}
+
+// Older blocks are read from the unmodified cache. Within this chunk,
+// use one 17 KiB compressed L1 panel per writer until the last query.
+#[inline(always)]
+pub fn writer(begin: u32, group: u32, block: u32) -> Option<u32> {
+    if block < begin { None } else { Some((block - begin) * 2 + group) }
+}
+
+// RESULT is Decode-only. The compressor and gather area is dead
+// before the first flash job. Together the two regions fit eight 17 KiB
+// panels in [0x3f000,0x50000) and [0x5f000,0x70000), respectively.
+#[inline(always)]
+pub fn kv_slot(i: u32) -> u32 {
+    0x3f000 + ((i & 4) << 15) + (i & 3) * 17408
+}
+
+#[inline(always)]
+pub fn batch_finished(i: u32, blocks: u32) -> bool {
+    i % 2 != 0 || i + 1 == blocks
+}
+
+// Each closing barrier publishes two new panels, retiring both slots
+// that the leader will fill next. Before joining the barrier at i, all
+// participants must have finished slot(i + 2 - 8), including its PV.
+#[inline(always)]
+pub fn kv_credit(i: u32) -> u32 {
+    (i + 3).saturating_sub(8)
+}
+
+// Split -0.00021219444 into -7120 * 2^-25 and -131 * 2^-36.
+pub const fn gate_split(lo: f32) -> [f32; 2] {
+    let coarse = f32::from_bits(lo.to_bits() & !0x7ff);
+    [coarse, lo - coarse]
+}
+
+// A pair holds two adjacent 16-value vectors in one V row. The
+// header indexes row groups of sixteen, then columns, then rows.
+#[inline(always)]
+pub fn value_header(pair: u32) -> u32 {
+    (pair / 32 * 64) + (pair % 2 * 32) + (pair / 2 % 16)
+}
+
+// Four consecutive matrix rows lie in one 8x16 face. P streams all
+// four faces into contiguous BF16. The PV unpacker uses the actual
+// height as its per-face stride. Q and the other products stay at 64.
+#[inline(always)]
+pub fn pack_row(face: u32, row: u32) -> u32 {
+    row / 8 * 32 + row % 8 + face * 8
+}
+
+#[inline(always)]
+pub fn p_stride(panels: u32, height: u32) -> u32 {
+    if panels == 4 && height == 2 { 16 } else { 64 }
+}
+
+// Per panel the first ticket publishes all maxima, the next all
+// sums. TRISC2 releases packing and PV in the same two stages.
+#[inline(always)]
+pub fn maximum_ticket(panel: u32) -> u32 {
+    panel * 2 + 1
+}
+
+// Four 8x16 FP32 Dst faces make up one row strip.
+pub const P_Z_STRIDE: u32 = 4 * 8 * 16 * 4;

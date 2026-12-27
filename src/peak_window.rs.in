@@ -1,0 +1,26 @@
+// The mesh and the local KV head stay fixed for all three waves of one
+// 512-token job. With a 2048-token window at most 36 panels are live at
+// once. Global attention can use this mapping only before block 32.
+#[inline(always)]
+pub fn keep_panels(begin: u32, layer: u32) -> bool {
+    layer % 4 != 3 || begin < 32
+}
+
+#[inline(always)]
+pub fn saved_panels(begin: u32, first: u32, wave: u32) -> u32 {
+    if wave == 0 { 0 } else { begin + end_block(wave - 1) - first }
+}
+
+#[inline(always)]
+pub fn window_slot(index: u32, tiled: bool) -> u32 {
+    // index is relative to (begin - 32), even for short prompts. The
+    // team fence retires panels 0..2 before 36..38, 2..4 before 38..40.
+    let page = if index < 36 { index } else { index - 36 };
+    if tiled {
+        // The BF16 O scatter owns [0x90000,0xd0000).
+        if page < 8 { kv_slot(page) } else { 0xd0000 + (page - 8) * 17408 }
+    } else {
+        // The FP32 O scatter owns [0xd0000,0xf0000).
+        if page < 15 { 0x90000 + page * 17408 } else { 0xf0000 + (page - 15) * 17408 }
+    }
+}

@@ -1,0 +1,25 @@
+    // Decode accumulates both 64-channel halves in Dst rows 384..512.
+    // The four groups of four heads use the exact order of the scalar
+    // SHORT loop. Only the first block skips the previous numerator.
+    // Keep all immediate operands in the Tensix issue stream.
+    #[inline(never)]
+    fn tail_pv<const MERGE:bool>(base:u32) {
+        macro_rules! cell {
+            ($a:expr) => {{
+                unsafe {crate::tt_bare::tensix_seq!(0x7003e000u32+$a);}
+                if MERGE {
+                    op(0x7023e000+base+$a);
+                    unsafe {crate::tt_bare::tensix_seq!(0x84021000u32,0x8f000000u32);}
+                }
+                op(0x7204e000+base+$a);
+            }};
+        }
+        macro_rules! heads {
+            ($r:expr,$a:expr) => {{
+                unsafe {crate::tt_bare::tensix_seq!(0x7013e000u32+320+$r);}
+                cell!($a); cell!($a+2); cell!($a+8); cell!($a+10);
+                cell!($a+16); cell!($a+18); cell!($a+24); cell!($a+26);
+            }};
+        }
+        heads!(0,0); heads!(4,4); heads!(8,32); heads!(12,36);
+    }

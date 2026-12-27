@@ -1,0 +1,54 @@
+            if H == 2 {
+                // These kernels only use row-major products, including QK/PV.
+                // Expansion uses THCON_SEC0_REG1 bit 3 to force a narrow
+                // unpack for BFP4. Restore PACR's normal mode before the
+                // first UNPACR, otherwise slice zero runs at x1 until T2
+                // configures the packer. The expansion gate retires PACR
+                // before T0 makes this shared configuration change.
+                direct_cfg(1, (1 << 29) | (fmt << 17) | (5 << 21));
+                direct_cfg(71, 0);
+                direct_cfg(70, 1);
+                direct_cfg(119, 0);
+                direct_cfg(24, 65535);
+                direct_cfg(28, 256);
+                direct_cfg(50, 256);
+                direct_cfg(57, 0);
+                direct_cfg(56, 1 << 20);
+                direct_cfg(59, 256);
+                direct_cfg(84, 0x400040);
+                direct_cfg(64, 0x100010 | fmt);
+                direct_cfg(65, shape);
+                direct_cfg(66, 0);
+                direct_cfg(72, fmt);
+                direct_cfg(73, 3);
+                direct_cfg(76, right / 16 - 1);
+                direct_cfg(86, 0x100010);
+                direct_cfg(112, 0x100015);
+                direct_cfg(113, x_shape);
+                direct_cfg(120, 5);
+                direct_cfg(121, 3);
+                fence();
+                unsafe {
+                    crate::tt_bare::tensix_seq!(
+                        0xb2010000u32, 0xb2050004u32, 0xb20c0000u32,
+                        0xb21c0000u32, 0x5e2ffc00u32, 0x5e4ffc00u32,
+                    )
+                }
+                drain();
+                unsafe { tt::configure_mop(0x04000020, panels - 1) }
+            }
+            if H == 3 {
+                unsafe {
+                    crate::tt_bare::tensix_seq!(
+                        0xb2010000u32, 0xb20b0000u32, 0xb21d0000u32, 0xb21e0000u32,
+                        0xb20c8080u32, 0xb21c8000u32,
+                    )
+                }
+                op(if phases > 1 { 0xb21f2000 } else { 0xb21f0000 });
+                unsafe {
+                    crate::tt_bare::tensix_seq!(
+                        0xb20d0800u32, 0xb20e8010u32, 0xb20f8080u32,
+                        0xa3200004u32, 0xa3220008u32,
+                    )
+                }
+                drain();

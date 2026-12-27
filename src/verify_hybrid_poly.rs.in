@@ -1,0 +1,55 @@
+    // Keep the first four Horner coefficients in L11..14 for the
+    // entire split. QK and PV use the other two TRISCs.
+    if first {
+        flash_constants(&[0.001339529, 0.00967076, 0.05550341, 0.24022212]);
+    }
+    issue!(0x71204b40); // 12582912
+    for g in 0..rows / 4 {
+        let r = g * 4;
+        let a = g / 2 * 32 + g % 2 * 4;
+        issue!(0x71000000); // L0 = 0
+        imm(1, 0.088388346);
+        for j in 0..8 {
+            let d = a + j / 2 * 8 + j % 2 * 2;
+            op(0x7033e000 + d);
+            if first && d == 0 {
+                // Scale, clamp, then the same FP32 range reduction and
+                // polynomial as record_exp. L10 is the constant one.
+                issue!(0x04000203);
+                issue!(0x8f000000);
+                issue!(0x86031932);
+                issue!(0x7150c2a0);
+                issue!(0x92000351);
+                imm(5, core::f32::consts::LOG2_E);
+                issue!(0x86035932);
+                issue!(0x8f000000);
+                issue!(0x850a3240);
+                issue!(0x8f000000);
+                issue!(0x850a4252);
+                issue!(0x8f000000);
+                issue!(0x850a3532);
+                issue!(0x7a017041);
+                issue!(0x840b3c60);
+                issue!(0x8f000000);
+                issue!(0x84063d60);
+                issue!(0x8f000000);
+                issue!(0x84063e60);
+                imm(7, core::f32::consts::LN_2);
+                issue!(0x84063760);
+                issue!(0x8f000000);
+                issue!(0x84063a60);
+                issue!(0x8f000000);
+                issue!(0x79000464);
+                // Sum before rounding P. PACR truncates, so bias by
+                // 0x7fff plus the retained LSB for ties to even.
+                issue!(0x850a0600);
+                issue!(0x7a00f645);
+                issue!(0x7afe1445);
+                issue!(0x71527fff);
+                issue!(0x79000564);
+                issue!(0x79000464);
+            } else {
+                issue!(0x04000200);
+            }
+            op(0x7264e000 + d);
+        }

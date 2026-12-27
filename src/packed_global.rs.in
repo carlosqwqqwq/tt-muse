@@ -1,0 +1,98 @@
+// Global tree nodes have identical prefix bounds. Each split packs the
+// same heads from every node, node-major, into G before Q becomes PV.
+fn packed_global<const H: u32, const WIDTH: u32, const N: u32>(
+    team: &mut Team<WIDTH>,
+    l: u32,
+    pos: u32,
+    first: u32,
+    end: u32,
+) {
+    use super::super::fpu_attn as f;
+    let t = team.t;
+    let heads = 64 / N;
+    let slices = 16 / heads;
+    let splits = 60 / slices;
+    let lane = t % (2 * slices);
+    let rank = t / (2 * slices);
+    if H == 0 {
+        for i in 0..9 {
+            unsafe { ((f::CTRL + i * 64) as *mut u32).write_volatile(0) }
+        }
+        for node in 0..N {
+            transfer(
+                t,
+                f::G + node * heads * 512,
+                lane / slices * N + node,
+                f::Q + lane * heads * 512,
+                heads * 512,
+                false,
+                One,
+            );
+        }
+    }
+    // All remote reads of Q must finish before any tile accumulates PV.
+    team.sync();
+    let (start, stop) = batch_range(rank, splits, pos.div_ceil(64));
+    let job = f::Job {
+        layer: l,
+        start: pos - 1,
+        tokens: N,
+        first: start * 64,
+        blocks: stop - start,
+        bank: 0,
+        address: 0,
+        // Byte 12 is reserved in the root metadata. Only the packed
+        // global path uses it to share the panel between head slices.
+        leader: unsafe { (0x1cc0c as *const u32).read_volatile() },
+        rows: 1,
+        cols: 1,
+        partial: 1,
+        shards: 1,
+    };
+    unsafe { f::decode::<H, true, DefaultCache>(t, job, lane / slices, ATTENTION_PHASES) }
+    team.sync();
+    // Fold excess ranks to eight. Then exchange complementary row
+    // ranges instead of moving all 64 rows to a single root. At steps
+    // 4, 2, 1 each partner writes only rows the other never consumes.
+    let mut step = splits.next_power_of_two() / 2;
+    while step > 0 {
+        let peer = rank ^ step;
+        if rank < step.max(8) && peer < splits {
+            let row = (rank & !(step - 1)) * 8;
+            let count = step.min(8) * 8;
+            if H == 0 {
+                let tile = peer * 2 * slices + lane;
+                transfer(t, f::G, tile, f::OUT + row * 512, count * 512, false, One);
+                transfer(t, f::Q, tile, f::STATE, 768, false, One);
+            }
+            rendezvous();
+            if H == 4 {
+                unsafe { f::merge_global(row, count as usize) }
+            }
+        }
+        team.sync();
+        step /= 2;
+    }
+    // Reconstruct the first suffix accumulator. A worker may straddle
+    // slice boundaries. Fetch full state panels to preserve 64-byte NoC alignment.
+    if H == 0 && first < 16 {
+        for s in 0..slices {
+            let peer = (t % N * heads / 8 * 2 + t / N % 2) * slices + s;
+            let h = first.max(s * heads);
+            let stop = end.min((s + 1) * heads);
+            if h < stop {
+                let row = t % N * heads;
+                transfer(
+                    t,
+                    f::MERGE + (h - first) * 512,
+                    peer,
+                    f::OUT + (row + h % heads) * 512,
+                    (stop - h) * 512,
+                    false,
+                    One,
+                );
+                transfer(t, f::MERGE_STATS + s * 768, peer, f::STATE, 768, false, One);
+            }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+/// Streaming equivalent of tt_bare::rvv::softmax_prefill. Its fixed
+/// 64-row interface cannot consume a 16-row slice while the other rows
+/// are still being produced by SFPU. Each call owns 16 maxima, sums
+/// and running maxima. The four dense arrays stay live
+/// until the wave finishes. Two copies of beta per row go into an
+/// otherwise zero strip at Dst row 384. TRISC2 owns ft0..7, v0..27,
+/// vl and vtype under the RV32IM ABI.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn state_flash(chunk: u32) {
+    const C: [f32; 7] = [SCALE, core::f32::consts::LOG2_E, 12582912., op::HI, op::LO, -80., 1.];
+    let changed: u32;
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "flw ft0,0({c})", "flw ft1,4({c})", "flw ft2,8({c})", "flw ft3,12({c})",
+            "flw ft4,16({c})", "flw ft5,20({c})", "flw ft6,24({c})",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v4,({d}),{ds}", "vle32.v v8,({s})",
+            "vfmul.vf v4,v4,ft0", "vfsub.vv v12,v4,v8", "vmflt.vv v0,v4,v8",
+            "vfmax.vv v4,v4,v8", "vse32.v v4,({s})",
+            "vfabs.v v12,v12", "vfneg.v v12,v12", "vfmax.vf v12,v12,ft5",
+            "vfmul.vf v16,v12,ft1", "vfadd.vf v16,v16,ft2", "vsll.vi v20,v16,23",
+            "vfsub.vf v16,v16,ft2", "vfnmsac.vf v12,ft3,v16", "vfnmsac.vf v12,ft4,v16",
+            "flw ft7,0({p})", "vfmv.v.f v16,ft7",
+            ".set pf_coeff,4", ".rept 7", "flw ft7,pf_coeff({p})", "vfmv.v.f v24,ft7",
+            "vfmadd.vv v16,v12,v24", ".set pf_coeff,pf_coeff+4", ".endr",
+            "vadd.vv v16,v16,v20", "vfmv.v.f v8,ft6",
+            "vmerge.vvm v12,v8,v16,v0", "vmerge.vvm v4,v16,v8,v0",
+            "addi {s},{s},512", "vse32.v v4,({s})",
+            "addi {s},{s},256", "vse32.v v12,({s})",
+            "vsse32.v v12,({beta}),{ds}", "addi {beta},{beta},32",
+            "vsse32.v v12,({beta}),{ds}",
+            "vmfne.vf v0,v4,ft6", "vmv.x.s {changed},v0", "fence rw,rw", ".option pop",
+            changed=lateout(reg)changed,
+            c=in(reg)C.as_ptr(), p=in(reg)op::POLY.as_ptr(), ds=in(reg)64,
+            d=in(reg)0xffbdc000u32 + chunk*1024,
+            beta=inout(reg)0xffbde000u32 + chunk*1024=>_,
+            s=inout(reg)STATE + stat_offset(chunk*16,0)=>_,
+        );
+        // OUT is unused until finish_flash, after the last rescale.
+        ((OUT + chunk * 2) as *mut u16).write(changed as u16);
+    }
+}
+
+// Consume the original sum and the new alpha and beta after SFPU
+// produces this group's numerator sum. TRISC2 still owns the high
+// Dst rows until the second beta ticket. Same FP32 mul then FMA as before.
+// Seven SFPU right rotations used the order 0,7,6,5,4,3,2,1 for
+// the consumed lane. All partial sums are normal positive floats, so
+// these ordered RVV additions have the same rounding. RV32IM makes
+// v4..v27, vl and vtype private to this RVV sequence.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn sum_flash(chunk: u32, split: bool) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v24,({sum}),{ds}", "bnez {part},3f",
+            "addi {sum},{sum},56",
+            "2:", "vlse32.v v8,({sum}),{ds}", "addi {sum},{sum},-8",
+            "vfadd.vv v24,v24,v8", "bne {sum},{end},2b", "3:",
+            "vle32.v v20,({s})", "vle32.v v4,({a})", "vle32.v v12,({beta})",
+            "vfmul.vv v24,v24,v12", "vfmacc.vv v24,v20,v4", "vse32.v v24,({s})",
+            "fence rw,rw", ".option pop",
+            s=in(reg)STATE + stat_offset(chunk*16,1), a=in(reg)STATE + stat_offset(chunk*16,2),
+            sum=inout(reg)0xffbdd000u32 + chunk*1024=>_,
+            part=in(reg)u32::from(!split) | chunk, end=in(reg)0xffbdd000u32,
+            beta=in(reg)STATE + stat_offset(chunk*16,3),
+            ds=in(reg)64,
+        );
+    }
+}
+
+// One 16-bit changed-row mask per chunk. Both 64-channel halves
+// have the same four face offsets, 16 KiB apart. Interleave a load,
+// a multiplication two faces behind and a store four faces behind.
+// The 48-row dense case took 9,206 vs 11,492 cycles on Blackhole.
+// TRISC2 owns all vector registers, ft0, vl and vtype under RV32IM.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn rescale_flash(rows: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "2:", "lhu {choose},0({mask})", "beqz {choose},5f",
+            "3:", "ctz {lane},{choose}", "addi {tmp},{choose},-1", "and {choose},{choose},{tmp}",
+            "slli {tmp},{lane},2", "add {tmp},{tmp},{state}", "flw ft0,0({tmp})",
+            "andi {tmp},{lane},7", "slli {tmp},{tmp},6", "andi {lane},{lane},8",
+            "slli {lane},{lane},8", "add {p},{q},{tmp}", "add {p},{p},{lane}",
+            "add {h},{p},{skip}", "addi {p1},{p},512", "addi {h1},{h},512",
+            "addi {p2},{p},1024", "addi {h2},{h},1024", "addi {p3},{p},1536",
+            "addi {h3},{h},1536", "vle32.v v0,({p})", "vle32.v v4,({p1})",
+            "vle32.v v8,({p2})", "vfmul.vf v0,v0,ft0", "vle32.v v12,({p3})",
+            "vfmul.vf v4,v4,ft0", "vle32.v v16,({h})", "vfmul.vf v8,v8,ft0",
+            "vse32.v v0,({p})", "vle32.v v20,({h1})", "vfmul.vf v12,v12,ft0",
+            "vse32.v v4,({p1})", "vle32.v v24,({h2})", "vfmul.vf v16,v16,ft0",
+            "vse32.v v8,({p2})", "vle32.v v28,({h3})", "vfmul.vf v20,v20,ft0",
+            "vse32.v v12,({p3})", "vfmul.vf v24,v24,ft0", "vse32.v v16,({h})",
+            "vfmul.vf v28,v28,ft0", "vse32.v v20,({h1})", "vse32.v v24,({h2})",
+            "vse32.v v28,({h3})",
+            "bnez {choose},3b",
+            "5:", "add {q},{q},{step}", "addi {state},{state},64",
+            "addi {mask},{mask},2", "bne {mask},{end},2b", "fence rw,rw", ".option pop",
+            mask=inout(reg)OUT=>_, end=in(reg)OUT + rows / 8,
+            q=inout(reg)Q=>_, state=inout(reg)STATE + stat_offset(0,2)=>_, step=in(reg)4096u32,
+            skip=in(reg)16384u32, h=out(reg)_, p=out(reg)_,
+            p1=out(reg)_, p2=out(reg)_, p3=out(reg)_,
+            h1=out(reg)_, h2=out(reg)_, h3=out(reg)_,
+            tmp=out(reg)_, lane=out(reg)_, choose=out(reg)_,
+        );
+    }
+}

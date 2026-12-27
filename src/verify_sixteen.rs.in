@@ -1,0 +1,220 @@
+// Three workers per (node, GQA group). Split by head for RoPE and
+// the masked suffix, by 64-token panel for the immutable BFP8 prefix.
+fn verify_attention<const H: u32, const WIDTH: u32>(team: &mut Team<WIDTH>, l: u32, pos: u32) {
+    use super::super::fpu_attn as f;
+    let t = team.t;
+    let owner = t % 16;
+    let group = t / 16 % 2;
+    let rank = t / 32;
+    let root = t % 32;
+    let meta = 0x1cc00 + owner * 16;
+    let depth = unsafe { (meta as *const u32).read_volatile() };
+    let lo = if l % 4 == 3 {
+        0
+    } else {
+        (pos + depth).saturating_sub(2047) / 64
+    };
+    let blocks = pos.div_ceil(64) - lo;
+    let parts = blocks.min(3);
+    let first = rank * 16 / 3;
+    let end = (rank + 1) * 16 / 3;
+    let off = group * 8192 + first * 512;
+    let size = (end - first) * 512;
+    let kv = 0x60000;
+    // Reserve a separate worker per node for K/V so its GDDR write
+    // overlaps the query normalization and fan-in.
+    if (96..112).contains(&t) {
+        if H == 0 {
+            transfer(t, Y + 16384, owner, Y + 16384, 2048, false, One);
+        }
+        rendezvous();
+        if H == 4 {
+            let s = data(S, 8);
+            scale(Y + 16384, 256, s[1]);
+            scale(Y + 17408, 256, s[2]);
+            for i in 0..2 {
+                rotate_head(Y + 16384 + i * 512, l % 4 != 3, false, 0x1c800);
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            io(t, Y + 16384, 0xd6200000 + (l * 64 + owner) * 2048, 2048, true);
+            send(t, Y + 16384, 119, kv + owner * 2048, 2048);
+        }
+    }
+    if rank < 3 {
+        if H == 0 {
+            for i in 0..4 {
+                unsafe { ((f::CTRL + i * 64) as *mut u32).write_volatile(0) }
+            }
+            if t >= 16 {
+                transfer(t, Y + off, owner, Y + off, size, false, One);
+            }
+        }
+        rendezvous();
+        if H == 0 && t >= 16 {
+            let gate = Y + 18432 + off;
+            transfer(t, gate, owner, gate, size, false, One);
+        }
+        // One read per quartet during QKV. Fetch the shared BFP8 panel
+        // over NoC 1 while TRISC2 normalizes and rotates the queries.
+        if H == 0 && rank < parts && pos <= 192 && t % 4 != 0 {
+            transfer(t, 0xd4000, t & !3, 0xd4000, BLOCK, false, One);
+        }
+        if H == 4 {
+            let s = data(S, 8);
+            scale(Y + off, size / 4, s[0]);
+            for i in first..end {
+                rotate_head(Y + group * 8192 + i * 512, l % 4 != 3, true, 0x1c800);
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            send(t, Y + off, root, f::Q + off, size);
+        }
+        if H == 4 {
+            scale(Y + 18432 + off, size / 4, data(S, 8)[3]);
+        }
+    }
+    team.sync();
+    // The mesh release root is outside the 96 FPU workers. Complete
+    // its release before issuing the one KV multicast on that same tile.
+    if H == 0 && t == 119 {
+        unsafe {
+            tt::transfers_on(t, One, |q| {
+                let buf = loc(kv, 16 * 2048);
+                q.multicast(One, buf, Mesh::ALL, buf, false, tt::Axis::X)
+                    .ok()
+                    .unwrap();
+            });
+        }
+    }
+    if rank < parts {
+        if H == 0 && rank != 0 {
+            let q = f::Q + group * 8192;
+            transfer(t, q, root, q, 8192, false, One);
+        }
+        rendezvous();
+        if H != 1 {
+            let (start, stop) = batch_range(rank, parts, blocks);
+            let job = f::Job {
+                layer: l,
+                start: pos - 1,
+                tokens: 1,
+                first: (lo + start) * 64,
+                blocks: stop - start,
+                bank: 0,
+                address: depth + 1,
+                leader: (pos <= 192) as u32,
+                rows: 1,
+                cols: 1,
+                partial: 1,
+                shards: 1,
+            };
+            unsafe { f::decode::<H, true, DefaultCache>(t, job, group, ATTENTION_PHASES) }
+        }
+    }
+    team.sync();
+    // Pull only this worker's heads. Keep partials separate from OUT
+    // until every peer has finished reading its panel.
+    if rank < 3 {
+        if H == 0 {
+            // At most six independent reads. Drain once at the end of
+            // the scope before releasing the vector worker.
+            unsafe {
+                tt::transfers_on(t, One, |q| {
+                    for i in 0..parts {
+                        let peer = root + 32 * i;
+                        for (src, dst, n) in [
+                            (f::OUT + first * 512, f::MERGE + i * 4096, size),
+                            (f::STATE, f::MERGE_STATS + i * 192, 192),
+                        ] {
+                            let remote = Peer::new(peer, loc(src, n)).ok().unwrap();
+                            let _ = q.read(One, remote, loc(dst, n)).ok().unwrap();
+                        }
+                    }
+                })
+            }
+        }
+        rendezvous();
+        if H == 4 {
+            let mask = unsafe { ((meta + 4) as *const u32).read_volatile() };
+            // A node sees the same keys on every head. Compact the mask once.
+            let mut keys = [0u32; 16];
+            let mut count = 0;
+            for j in 0..16 {
+                if mask & (1 << j) != 0 {
+                    keys[count] = kv + group * 512 + j * 2048;
+                    count += 1;
+                }
+            }
+            let keys = &keys[..count];
+            for h in first..end {
+                let a = Y + group * 8192 + h * 512;
+                let q = data(a, 128);
+                // The first panel is already an unnormalized accumulator.
+                // Scale it only once for all visible suffix rows.
+                let acc = data(f::MERGE + (h - first) * 512, 128);
+                let stats = data(f::MERGE_STATS + h * 12, 3);
+                let (mut max, mut sum) = (stats[0], stats[1]);
+                use crate::user::ondevice_ops::rvv;
+                for i in 1..parts {
+                    let other = data(f::MERGE_STATS + i * 192 + h * 12, 3);
+                    let (next, alpha, beta) = if ops::less(max, other[0]) {
+                        (other[0], ops::exp(ops::sub(max, other[0])), 1.)
+                    } else {
+                        (max, 1., ops::exp(ops::sub(other[0], max)))
+                    };
+                    sum = ops::madd(sum, alpha, ops::mul(other[1], beta));
+                    unsafe {
+                        rvv::update_128(
+                            acc,
+                            data(f::MERGE + i * 4096 + (h - first) * 512, 128),
+                            alpha,
+                            beta,
+                        )
+                    }
+                    max = next;
+                }
+                let scores = data(0xd0200, 16);
+                for (score, &key) in scores.iter_mut().zip(keys) {
+                    *score = ops::dot(q, data(key, 128));
+                }
+                let c = [
+                    0.088388346,
+                    core::f32::consts::LOG2_E,
+                    ops::HI,
+                    ops::LO,
+                    -80.,
+                ];
+                let (next, extra) = unsafe {
+                    rvv::softmax_weights(&mut scores[..count], &c, ops::POLY.as_ptr(), max)
+                };
+                let mut alpha = ops::exp(ops::sub(max, next));
+                sum = ops::madd(sum, alpha, extra);
+                for (&score, &key) in scores.iter().zip(keys) {
+                    unsafe { rvv::update_128(acc, data(key + 1024, 128), alpha, score) }
+                    alpha = 1.;
+                }
+                ops::gate_output(acc, data(a + 18432, 128), sum);
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            // Split at four-head boundaries and write directly into Stage X.
+            let mut i = first;
+            while i < end {
+                let next = end.min((i / 4 + 1) * 4);
+                send(
+                    t,
+                    f::MERGE + (i - first) * 512,
+                    group * 4 + i / 4,
+                    0x58000 + owner * 2048 + i % 4 * 512,
+                    (next - i) * 512,
+                );
+                i = next;
+            }
+        }
+    }
+    team.sync();
+}

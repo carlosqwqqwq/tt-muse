@@ -1,0 +1,15 @@
+    // Schraudolph BF16 bit-trick exponential in base-2 score units.
+    // L3/L5 carry score - max + 116 (clamped >= 0); L11 = 128 and L14
+    // folds the 127*128 bias and the 116 offset. The result's high
+    // 16 bits are the approximate BF16 probability.
+    #[inline(always)]
+    fn record_flash_pair() {
+        issue!(0x04000073); // REPLAY len=7
+        issue!(0x8f000000); // t2
+        issue!(0x8f000000); // t3
+        issue!(0x8f000000); // t4
+        issue!(0x840b3e10); // t5, L1 = L3 * 128 + L14
+        issue!(0x840b5e20); // t6, L2 = L5 * 128 + L14
+        issue!(0x7a010011); // t7, L1 <<= 16
+        issue!(0x7a010021); // t8, L2 <<= 16
+    }

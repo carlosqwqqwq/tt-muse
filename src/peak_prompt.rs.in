@@ -1,0 +1,12 @@
+                if compressed {
+                    use super::super::peak_embed as e;
+                    if h==0 {
+                        let (bank,base,row)=if SPECIAL {
+                            (t%8,X_LONG+x_chunk*64*HIDDEN,(t+slot*120)/8)
+                        }else{(0,WIDE_INPUT,t+slot*120)};
+                        if slot==0 {stream_io(t,bank,base,0x40000,e::TABLE,false);}
+                        stream_io(t,bank,base+e::TABLE+row*e::STRIDE,e::RAW,e::STRIDE,false);
+                    }
+                    local_gate::<WIDTH>().wait();
+                    if h!=0 {e::unpack(h,r);}
+                } else

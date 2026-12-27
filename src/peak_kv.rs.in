@@ -1,0 +1,40 @@
+            use super::peak_wire::{copy, kv_fence, kv_multicast, gddr_xy, xy};
+            // Keep the release buffer separate from the local semaphore.
+            // The followers only read the marker. Only the leader resets
+            // its credit counter, before the wave's full-team entry fence.
+            const ARRIVED:u32 = CTRL + 4 * 64;
+            const REPLY:u32 = CTRL + 5 * 64;
+            const RELEASE:u32 = CTRL + 6 * 64;
+            let marker=RELEASE as *mut u32;
+            for i in 0..j.blocks {
+                if tile == j.leader {
+                    let block = j.first / 64 + i;
+                    let (source,addr)=if let Some(t)=writer(j.address,j.leader/6,block) {
+                        (xy(t),0x70000)
+                    } else {
+                        (gddr_xy(tile,(j.bank+2*i)%8),packed_kv(j.layer,block))
+                    };
+                    copy(tile,slot(i),source,addr,BLOCK,false,0);
+                    kv_multicast(tile,mesh,slot(i),BLOCK);
+                }
+                if batch_finished(i,j.blocks) {
+                    let (target,local)=kv_fence(i,j.blocks,mesh.size()-1);
+                    if target!=0 {
+                        retired.wait(local);
+                        if tile==j.leader {
+                            sem(4).wait(target);
+                        } else {
+                            super::engine::device::credit(tile,j.leader,ARRIVED,REPLY);
+                        }
+                    }
+                    // A tile can credit batch k+1 only after it has seen
+                    // the release for k. It cannot hide a slow k reader.
+                    if tile==j.leader {
+                        marker.write_volatile(i+1);
+                        kv_multicast(tile,mesh,RELEASE,64);
+                    } else {
+                        super::projection_schedule::wait_marker(RELEASE, i+1);
+                    }
+                    ready.swap(i+1);
+                }
+            }

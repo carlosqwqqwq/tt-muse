@@ -1,0 +1,138 @@
+// TRISC0 exclusively owns Dst and replay until the final PACR drain,
+// while TRISC2 normalizes the disjoint Q/K rows. Use both FP32 Dst
+// halves for the reduced argument and the power-of-two exponent.
+#[inline(never)]
+pub fn gate_horner(g: u32) {
+    use super::super::{fpu_attn::gate_split, ondevice_ops::{HI, LO, POLY}};
+    const SPLIT: [f32; 2] = gate_split(LO);
+    load_pair(g, g);
+    issue!(0xb2010000);
+    issue!(0x3700000f);
+    issue!(0x8a00300a);
+    flash_constants(&[core::f32::consts::LOG2_E, HI, SPLIT[0], SPLIT[1]]);
+    for a in (0..256).step_by(4) {
+        op(0x7023e000 + a);
+        op(0x7033e000 + a + 2);
+        if a == 0 {
+            // Clamp -G to [-80,80], then form k using FP32 RNE.
+            issue!(0x040001f3);
+            issue!(0x7100c2a0); issue!(0x7110c2a0);
+            issue!(0x7c000221); issue!(0x7c000331);
+            issue!(0x92000201); issue!(0x92000311);
+            issue!(0x7c000221); issue!(0x7c000331);
+            issue!(0x92000201); issue!(0x92000311);
+            issue!(0x7c000221); issue!(0x7c000331);
+            issue!(0x8602b940); issue!(0x8603b950);
+            issue!(0x71104b40);
+            issue!(0x850a4140); issue!(0x850a5150);
+            issue!(0x850a4162); issue!(0x850a5172);
+            // For nonzero k, 0.34 < |G| <= 80, so G is an integer
+            // multiple of 2^-25. Products with HI and both parts of LO
+            // are exact (|k| <= 115). The first two differences remain
+            // multiples of 2^-25 smaller than 0.5 in magnitude. Only
+            // the last subtraction rounds, exactly as in the RVV FMA.
+            issue!(0x8606c900); issue!(0x8607c910);
+            issue!(0x850a2022); issue!(0x850a3132);
+            issue!(0x8606d900); issue!(0x8607d910);
+            issue!(0x850a2022); issue!(0x850a3132);
+            issue!(0x8606e900); issue!(0x8607e910);
+            issue!(0x850a2022); issue!(0x850a3132);
+        } else {
+            issue!(0x040001f0);
+        }
+        op(0x7244e000 + a + 256);
+        op(0x7254e000 + a + 258);
+        op(0x7224e000 + a);
+        op(0x7234e000 + a + 2);
+    }
+    issue!(0xa28e0800);
+    drain();
+    flash_constants(&[POLY[0], POLY[1], POLY[2], POLY[3]]);
+    imm(0, POLY[4]);
+    imm(1, POLY[5]);
+    for a in (0..256).step_by(4) {
+        op(0x7023e000 + a);
+        op(0x7033e000 + a + 2);
+        op(0x7063e000 + a + 256);
+        op(0x7073e000 + a + 258);
+        if a == 0 {
+            // Separate SFPMUL and SFPADD preserve the RVV multiply then
+            // add rounding. Even/odd column parities fill latency slots.
+            issue!(0x04000203);
+            issue!(0x860b2940); issue!(0x860b3950);
+            issue!(0x850a4c40); issue!(0x850a5c50);
+            issue!(0x86042940); issue!(0x86053950);
+            issue!(0x850a4d40); issue!(0x850a5d50);
+            issue!(0x86042940); issue!(0x86053950);
+            issue!(0x850a4e40); issue!(0x850a5e50);
+            issue!(0x86042940); issue!(0x86053950);
+            issue!(0x850a4040); issue!(0x850a5050);
+            issue!(0x86042940); issue!(0x86053950);
+            issue!(0x850a4140); issue!(0x850a5150);
+            issue!(0x86042940); issue!(0x86053950);
+            issue!(0x850a4a40); issue!(0x850a5a50);
+            issue!(0x86042940); issue!(0x86053950);
+            issue!(0x850a4a40); issue!(0x850a5a50);
+            issue!(0x7a017061); issue!(0x7a017071);
+            issue!(0x79000644); issue!(0x79000754);
+        } else {
+            issue!(0x04000200);
+        }
+        issue!(0x850a4a40); issue!(0x850a5a50);
+        op(0x7244e000 + a);
+        op(0x7254e000 + a + 2);
+    }
+    for i in 11..15 { op(0x91000001 | (i << 4)); issue!(0x8f000000); }
+    gate_store(g);
+}
+
+// Q occupies the entire low half, with adjacent groups of four rows
+// holding the two 64-channel vectors of a head. The contiguous sine
+// and cosine vectors occupy rows 256..263 of the high half.
+#[inline(never)]
+pub fn rotate_queries(q: u32, rot: bool) {
+    load_pair(q, 0x3f000);
+    issue!(0xb2010000);
+    issue!(0x3700000f);
+    issue!(0x8a00300a);
+    imm(0, 3.87);
+    for head in 0..32 {
+        let inv = unsafe { ((0x20600 + 4 * head) as *const f32).read_volatile() };
+        imm(1, inv);
+        for parity in [0, 2] {
+            let a = head * 8 + parity;
+            op(0x7023e000 + a);
+            op(0x7033e000 + a + 4);
+            issue!(0x86021920); issue!(0x86031930); // normalize
+            issue!(0x86020920); issue!(0x86030930); // scale
+            if rot {
+                op(0x7043e000 + 256 + parity);
+                op(0x7053e000 + 260 + parity);
+                // Separate multiplies and add/subtract preserve the
+                // original FP32 rotation, with no MAD contraction.
+                issue!(0x86025960); issue!(0x86034970);
+                issue!(0x86024920); issue!(0x86035930);
+                issue!(0x850a6762); issue!(0x850a2330);
+                op(0x7264e000 + a);
+            } else {
+                op(0x7224e000 + a);
+            }
+            op(0x7234e000 + a + 4);
+        }
+    }
+    gate_store(q);
+}
+
+#[inline(never)]
+fn gate_store(g: u32) {
+    issue!(0xa28e0800);
+    drain();
+    for (i, v) in [(12, 64 << 16), (18, 1), (68, 0), (70, 1), (40, 1), (69, g / 16 - 1)] {
+        cfg(i, v);
+    }
+    fence();
+    issue!(0x5e803c00);
+    issue!(0x5480000f);
+    pack_rows::<true>(0, 16384);
+    drain();
+}

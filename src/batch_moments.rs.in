@@ -1,0 +1,48 @@
+// TRISC2 owns a nonempty multiple of 64 channels. The four statistics
+// share the existing 64-byte contribution of this worker. v0..v15
+// hold y.y, r.r, r.u and u.u, where u = (1 + W) * y.
+#[inline(never)]
+fn moments(r: u32, y: u32, n: u32, s: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vmv.v.i v0,0", "vmv.v.i v4,0", "vmv.v.i v8,0",
+            "vmv.v.i v12,0", "vmv.v.i v28,0", "fmv.w.x ft0,{one}",
+            "2:", "vle32.v v16,({r})", "vle32.v v20,({y})", "vle32.v v24,({w})",
+            "vfadd.vf v24,v24,ft0", "vfmacc.vv v0,v20,v20", "vfmacc.vv v4,v16,v16",
+            "vfmul.vv v24,v24,v20", "vfmacc.vv v8,v24,v16", "vfmacc.vv v12,v24,v24",
+            "addi {y},{y},64", "addi {w},{w},64", "addi {r},{r},64", "bne {r},{end},2b",
+            "vfredosum.vs v16,v0,v28", "vfredosum.vs v20,v4,v28",
+            "vfredosum.vs v24,v8,v28", "vfredosum.vs v0,v12,v28",
+            "vsetivli zero,1,e32,m4,ta,ma",
+            "vse32.v v16,({s})", "addi {s},{s},4", "vse32.v v20,({s})",
+            "addi {s},{s},4", "vse32.v v24,({s})", "addi {s},{s},4", "vse32.v v0,({s})",
+            ".option pop",
+            one=in(reg)1f32.to_bits(), r=inout(reg)r=>_, y=inout(reg)y=>_,
+            w=inout(reg)W=>_, end=in(reg)r+n*4, s=inout(reg)s=>_,
+        );
+    }
+}
+
+// The initial pre-norm has no preceding residual. Later pre-norms
+// reuse their local factor, beyond the 120 published cache lines.
+#[inline(never)]
+fn factors(s: u32, step: u32, count: u32, i: u32, stash: u32) -> f32 {
+    if i > 0 && i % 2 == 0 {
+        return data(stash, 1)[0];
+    }
+    let sum = |col: u32| {
+        let mut x = 0.;
+        for k in 0..count {
+            x = ops::add(x, data(s + step * k + col, 1)[0]);
+        }
+        x
+    };
+    let c = ops::small_inverse(sum(0), 6656, if i == 0 { Norm::Centered } else { Norm::Post });
+    if i > 0 {
+        let d = ops::madd(c, ops::madd(c, sum(12), ops::mul(2., sum(8))), sum(4));
+        data(stash, 1)[0] = ops::small_inverse(d, 6656, Norm::Centered);
+    }
+    c
+}

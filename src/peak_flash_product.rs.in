@@ -1,0 +1,106 @@
+    // QK initializes this stream. Between products the same KV type,
+    // two MOPs and MVMUL replay remain live. Only the unpacking hart
+    // must restore its 2-instruction program after SFPU work.
+    #[inline(always)]
+    pub fn flash_product<const H: u32>(x: u32, y:u32, phases:u32, accumulate:bool,
+        right:u32, panels:u32, fmt:u32) {
+        use super::super::fpu_attn::{flash_mop, flash_stride};
+        let direct_cfg = |i, v| unsafe { crate::tt_bare::tensix::cfg(i, v) };
+        let pv = panels == 4;
+        let height = fmt >> 16;
+        let n = if pv { 2 } else { 1 };
+        if H == 2 {
+            if !pv {
+                direct_cfg(65, 8<<16|64);
+                direct_cfg(113, 8<<16|64);
+                unsafe { (0xffb80004 as *mut u32).write_volatile(7); }
+                direct_cfg(124,x/16-1);
+            }
+            for s in 0..n {
+                if !pv || s!=0 {
+                    direct_cfg(76, (right+s*flash_stride(fmt))/16-1);
+                    fence();
+                }
+                unsafe {
+                    crate::tt_bare::tensix_seq!(0x5160000bu32,0x5460000fu32);
+                    if pv && s==0 {
+                        crate::tt_bare::tensix_seq!(0x04000023u32,0x420080c1u32,0x428080c1u32);
+                    } else {
+                        crate::tt_bare::tensix_seq!(0x04000020u32);
+                    }
+                    crate::tt_bare::tensix_seq!(0x01800000u32,0xa2400006u32);
+                }
+                drain();
+            }
+        } else if H == 3 {
+            let last = 32 * (height-1)+24;
+            let replay = flash_mop(height, fmt);
+            if !pv {
+                unsafe {
+                    ((if phases>1 {0xffb80000u32}else{0xffb80004u32}) as *mut u32).write_volatile(7);
+                }
+                fence();
+            }
+            for s in 0..n {
+                unsafe { crate::tt_bare::tensix_seq!(0xa6010009u32,0xa5000008u32); }
+                op(0xb2010000 + (s<<8));
+                op(0x10140000+s);
+                if phases>1 {
+                    op(replay);
+                    op(0x2600c000+last);
+                    op(replay);
+                    op(0x26c00000+last)
+                } else {
+                    op(replay)
+                }
+                unsafe { crate::tt_bare::tensix_seq!(0x01800000u32,0xa2010010u32,0xa4000004u32); }
+            }
+            drain();
+        } else {
+            for s in 0..n {
+                if pv {
+                    direct_cfg(69,y/16-1+s*1024);
+                    direct_cfg(71,(accumulate as u32)<<19);
+                    fence();
+                }
+                unsafe { crate::tt_bare::tensix_seq!(0xa6010005u32,0xa5000004u32); }
+                if pv {
+                    op(0x5480000f+s*64);
+                    unsafe {
+                        crate::tt_bare::tensix_seq!(0xb2280004u32,0x50840000u32,0x04000083u32);
+                        crate::tt_bare::tensix_seq!(repeat 8; 0x41018000u32);
+                        for _ in 2..height { op(0x04000080); }
+                        crate::tt_bare::tensix_seq!(repeat 7; 0x41018000u32);
+                        crate::tt_bare::tensix_seq!(0x41018001u32,0xa2420008u32,0xb2280000u32);
+                    }
+                }
+                // PV drains PACR before it releases this half. QK has
+                // no PACR here and cannot be overwritten before packed.
+                if pv { drain(); }
+                op(0xa4000008);
+            }
+            if pv { direct_cfg(71,0); fence(); }
+            drain();
+        }
+    }
+
+
+    // QK has drained on this hart. Keep the SFPU independent of the
+    // two unpacker sections. The P epilogue writes packer registers
+    // 13/69/70 and the thread's REPLAY buffer, not the MOP descriptor.
+    #[inline(always)]
+    pub fn prepare_value(hart:u32, p:u32, right:u32, fmt:u32) {
+        let (a,b,count)=super::super::fpu_attn::value_shape(fmt);
+        unsafe {
+            if hart==2 {
+                crate::tt_bare::tensix::cfg(65,a);
+                crate::tt_bare::tensix::cfg(113,b);
+                (0xffb80004 as *mut u32).write_volatile(3);
+                crate::tt_bare::tensix::cfg(124,p/16-1);
+                crate::tt_bare::tensix::cfg(76,right/16-1);
+            } else {
+                (count as *mut u32).write_volatile(3);
+            }
+            fence();
+        }
+    }

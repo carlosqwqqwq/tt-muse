@@ -1,0 +1,18 @@
+            for h in first..end {
+                let a = Y + group * 8192 + h * 512;
+                let q = data(a, 128);
+                // Three SWA partials below the scratch accumulator.
+                let out = f::MERGE + 3 * 4096 + (h - first) * 512;
+                let mut state = att::Online::new(data(out, 128));
+                for i in 0..parts {
+                    state.merge(data(f::MERGE + i * 4096 + (h - first) * 512, 128),
+                                data(f::MERGE_STATS + i * 192 + h * 12, 3));
+                }
+                for j in 0..16 {
+                    if mask & (1 << j) != 0 {
+                        let k = kv + group * 512 + j * 2048;
+                        state.push(q, data(k, 128), data(k + 1024, 128));
+                    }
+                }
+                state.finish(data(a + 18432, 128));
+            }

@@ -1,0 +1,22 @@
+// All sixteen query heads have the same visible interval for one
+// decode token. Mask the prefix/suffix in Dst before the SFPU max.
+#[inline(never)]
+fn mask_decode(range: u32, bits: u32) {
+    let lo = range / 128;
+    let hi = range % 128;
+    for f in 0..4 {
+        let left = lo.saturating_sub(f * 16).min(16);
+        let right = hi.saturating_sub(f * 16).min(16);
+        if left == 0 && right == 16 {
+            continue;
+        }
+        for r in 0..16 {
+            let a = 0xffbd8000u32 + r / 8 * 2048 + f * 512 + r % 8 * 64;
+            unsafe {
+                crate::tt_bare::trisc2::rvv::fill_face(a, bits, left);
+                crate::tt_bare::trisc2::rvv::fill_face(a + right * 4, bits, 16 - right);
+            }
+        }
+    }
+    fence();
+}

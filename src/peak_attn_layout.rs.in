@@ -1,0 +1,220 @@
+// Each wave owns two 32 KiB pages from the initial scatter until its
+// final gate. The last page stops at 0x8d000, below token slot zero.
+// KV gather [0x60000,0x64000), compressor [0x68000,0x69100) and writer
+// [0x70000,0x74400) stay live while the query waves are in flight.
+#[inline(always)]
+pub fn query_buffers(wave: u32) -> (u32, u32) {
+    match wave {
+        0 => (0x21000, 0x29000),
+        1 => (0x75000, 0x7d000),
+        _ => (0x85000, 0x57000),
+    }
+}
+
+// Flatten each 64-token panel in (head slot, token) order. Each
+// group of 16 tokens uses its own rotation of the 16 query heads.
+// A job contains two or three heads on one causal panel.
+// A panel has 16*64 rows per KV head. Even panels split 20*48+2*32,
+// odd panels 18*48+5*32. Four pairs need exactly three waves of 60
+// workers. Each worker visits the original KV panels in order.
+#[inline(always)]
+pub fn assignment(wave: u32, rank: u32) -> (u32, u32, u32, u32) {
+    let slot = wave * 60 + rank;
+    let odd = u32::from(slot % 45 >= 22);
+    let block = slot / 45 * 2 + odd;
+    let job = slot % 45 - odd * 22;
+    let wide = 20 - odd * 2;
+    let first = job * 32 + job.min(wide) * 16;
+    (block, first / 64, first % 64, if job < wide { 48 } else { 32 })
+}
+
+#[inline(always)]
+pub fn first_block(wave: u32) -> u32 {
+    wave * 8 / 3
+}
+
+#[inline(always)]
+pub fn end_block(wave: u32) -> u32 {
+    (wave * 8 + 10) / 3
+}
+
+// Spreading the strips of one head over several workers keeps
+// changes of running maxima from concentrating on one rescale loop.
+// The inverse rotation below applies only within the same KV group.
+#[inline(always)]
+fn rotation(token: u32) -> u32 {
+    token % 64 / 16 * 3
+}
+
+#[inline(always)]
+pub fn strip_head(slot: u32, token: u32) -> u32 {
+    (slot + 16 - rotation(token)) % 16
+}
+
+#[inline(always)]
+pub fn query(token: u32, head: u32) -> (u32, u32, u32) {
+    let block = token / 64;
+    let wide = 20 - block % 2 * 2;
+    let chunk = (head + rotation(token)) % 16 * 4 + token % 64 / 16;
+    let (job, part) = if chunk < wide * 3 {
+        (chunk / 3, chunk % 3)
+    } else {
+        (wide + (chunk - wide * 3) / 2, chunk % 2)
+    };
+    let slot = block * 22 + block / 2 + job;
+    let (q, g) = query_buffers(slot / 60);
+    let rank = slot % 60;
+    let row = part * 16 + token % 16;
+    let peer = head / 16 * 6 + rank / 6 * 12 + rank % 6;
+    (peer, q + row * 512, g + row * 512)
+}
+
+// Older blocks are read from the unmodified cache. Within this chunk,
+// use one 17 KiB compressed L1 panel per writer until the last query.
+#[inline(always)]
+pub fn writer(begin: u32, group: u32, block: u32) -> Option<u32> {
+    if block < begin { None } else { Some((block - begin) * 2 + group) }
+}
+
+// RESULT is Decode-only. The compressor and gather area is dead
+// before the first flash job. Together the two regions fit eight 17 KiB
+// panels in [0x3f000,0x50000) and [0x5f000,0x70000), respectively.
+#[inline(always)]
+pub fn kv_slot(i: u32) -> u32 {
+    0x3f000 + ((i & 4) << 15) + (i & 3) * 17408
+}
+
+#[inline(always)]
+pub fn batch_finished(i: u32, blocks: u32) -> bool {
+    !i.is_multiple_of(2) || i + 1 == blocks
+}
+
+// Each closing barrier publishes two new panels, retiring both slots
+// that the leader will fill next. Before joining the barrier at i, all
+// participants must have finished slot(i + 2 - 8), including its PV.
+#[inline(always)]
+pub fn kv_credit(i: u32) -> u32 {
+    (i + 3).saturating_sub(8)
+}
+
+// Split -0.00021219444 into -7120 * 2^-25 and -131 * 2^-36.
+pub const fn gate_split(lo: f32) -> [f32; 2] {
+    let coarse = f32::from_bits(lo.to_bits() & !0x7ff);
+    [coarse, lo - coarse]
+}
+
+// A pair holds two adjacent 16-value vectors in one V row. The
+// header indexes row groups of sixteen, then columns, then rows.
+#[inline(always)]
+pub fn value_header(pair: u32) -> u32 {
+    (pair / 32 * 64) + (pair % 2 * 32) + (pair / 2 % 16)
+}
+
+// Four consecutive matrix rows lie in one 8x16 face. P streams all
+// four faces into contiguous BF16. The PV unpacker uses the actual
+// height as its per-face stride. Q and the other products stay at 64.
+#[inline(always)]
+pub fn pack_row(face: u32, row: u32) -> u32 {
+    row / 8 * 32 + row % 8 + face * 8
+}
+
+#[inline(always)]
+pub fn p_stride(panels: u32, height: u32) -> u32 {
+    if panels == 4 && height > 0 { height * 8 } else { 64 }
+}
+
+// Per panel the first ticket publishes all maxima, the next all
+// sums. TRISC2 releases packing and PV in the same two stages.
+#[inline(always)]
+pub fn maximum_ticket(panel: u32) -> u32 {
+    panel * 2 + 1
+}
+
+// Four 8x16 FP32 Dst faces make up one row strip.
+pub const P_Z_STRIDE: u32 = 4 * 8 * 16 * 4;
+
+// One fixed 16-row group includes the final PACR. Each extra group
+// advances the input by two 8-row strips.
+#[inline(always)]
+pub fn extra_strips(rows: u32) -> u32 {
+    rows / 16 - 1
+}
+
+// SFPLOADMACRO sequence bytes are Simple, MAD, Round and Store from
+// low to high. Count SFPU instructions so a REPLAY boundary, an address
+// update or a scalar pause cannot shorten a dependence.
+pub const P_MACRO: u32 = u32::from_le_bytes([
+    0,
+    0xc0 | 5 << 3 | 4, // t+6, template zero, write rounded P to L16
+    0,
+    0x40 | 7 << 3 | 3, // t+8, store L16 to the score address
+]);
+
+// Earlier keys tend to change more running maxima. Keep the expensive
+// sigmoid reciprocal for later keys, with at most one row per strip
+// in any pass. Short contexts finish the remaining rows at the end.
+#[inline(always)]
+pub fn gate_rows(rows: u32, gated: u32, remaining: u32) -> u32 {
+    ((rows - gated) / remaining).min(rows / 16)
+}
+
+// Four disjoint, dense arrays for previous maxima, sums, alpha and
+// beta. 64 rows use exactly 1 KiB ending at the semaphore region.
+#[inline(always)]
+pub const fn stat_offset(row: u32, field: u32) -> u32 {
+    field * 256 + row * 4
+}
+
+// With 2 fidelity phases the last MVMUL of each replay has its own
+// phase-advance instruction. BFP4 uses one phase, including the final
+// column of the final strip in REPLAY. At height 8 this uses 32 words.
+#[inline(always)]
+pub const fn flash_mop(height: u32, fmt: u32) -> u32 {
+    0x04000000 + ((4 * height - 1 + (fmt & 1)) << 4)
+}
+
+// All BFP8 and BFP4 KV slots have the same maximum pitch, but the
+// second half of V follows the first one's actual payload and header.
+#[inline(always)]
+pub const fn flash_stride(fmt: u32) -> u32 {
+    if fmt & 255 == 7 { 2304 } else { 4352 }
+}
+
+// Only the first unmasked QK sets up the two MOPs and records the matrix
+// replay for this query. Both PV products may then reuse those registers.
+#[inline(always)]
+pub const fn warm_product(panels: u32, first:bool) -> bool {
+    panels==4 || !first
+}
+
+// Slots 17 and 19 are the two-way gate/rotation handshake. Reuse
+// neither of these live counters in the panel pipeline.
+pub const QK_READY:u32 = 20;
+// Only live during the initial Q/G preparation. The first wave already
+// resets all 22 control slots before the local gate.
+pub const SCALED_Q:u32 = 21;
+#[inline(always)]
+pub const fn gate_query(slot:u32)->(u32,u32) {
+    let q=0x90000+slot*0x28000;
+    (q+18432,q)
+}
+#[inline(always)]
+pub const fn qk_ticket(i:u32) -> u32 { i+1 }
+
+// The leader publishes pairs of panels. One credit every two panels
+// protects all eight receive slots, including a final singleton transfer.
+#[inline(always)]
+pub const fn notify_retired(i:u32) -> bool { i&1 != 0 }
+
+#[inline(always)]
+pub const fn value_shape(fmt:u32) -> (u32,u32,u32) {
+    (4<<16|64,4<<16|((fmt>>16)*8),0xffb80000+4*(fmt&1))
+}
+
+// In long histories rescaling grows sparse. Once past the sliding
+// window, TRISC2 has time for ordered additions during P packing.
+// The first sixteen rows then hold eight lane sums each.
+#[inline(always)]
+pub fn split_sum(rows: u32, ticket: u32) -> bool {
+    rows >= 32 && ticket >= maximum_ticket(256)
+}

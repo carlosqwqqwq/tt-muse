@@ -1,0 +1,61 @@
+// Gate denominators are already in FP32. Finish the four exact
+// reciprocal updates on a 32-lane prefix while TRISC0 rotates queries.
+// Complete the remaining 96 lanes during QK softmax on each peer.
+// RV32IM does not allocate ft4, v8..v31 or vl and vtype. The base
+// advances by 512 bytes per row, over the requested contiguous span.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn sigmoid_flash(g: u32, n: u32, m: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "fmv.w.x ft4,{one}", "vsetvli {tmp},zero,e32,m8,ta,ma", "2:",
+            "add {tmp},{g},{len}", "3:", "vle32.v v16,({g})", "vrsub.vx v8,v16,{bias}",
+            ".rept 4", "vfmv.v.f v24,ft4", "vfnmsac.vv v24,v16,v8", "vfmacc.vv v8,v24,v8", ".endr",
+            "vse32.v v8,({g})", "addi {g},{g},128", "bne {g},{tmp},3b",
+            "add {g},{g},{skip}", "bne {g},{end},2b", ".option pop",
+            one=in(reg)1f32.to_bits(), bias=in(reg)0x7ef311c3u32,
+            tmp=out(reg)_, g=inout(reg)g=>_, end=in(reg)g+n*512,
+            len=in(reg)m*128, skip=in(reg)512-m*128,
+        );
+    }
+}
+
+/// Gather two matrix halves from Q in token-major order, apply inverse
+/// denominator and multiply by precomputed sigmoid gates. The two
+/// 512-byte-stride faces form one 32-lane contiguous output vector.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn finish_flash(g: u32, rows: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "fmv.w.x ft4,{one}",
+            // Newton reciprocal, then the original quotient correction
+            // for 1/sum. Multiplication by its unit numerator is exact.
+            // TRISC2 uses v0..31, ft4, ft7, vl and vtype. The
+            // contiguous sums are dead after the reciprocal pass.
+            "mv {d},{state}", "6:", "vsetvli {tmp},{rows},e32,m8,ta,ma",
+            "vle32.v v16,({d})", "vrsub.vx v8,v16,{bias}",
+            ".rept 5", "vfmv.v.f v24,ft4", "vfnmsac.vv v24,v16,v8", "vfmacc.vv v8,v24,v8", ".endr",
+            "vse32.v v8,({d})", "sub {rows},{rows},{tmp}", "slli {tmp},{tmp},2",
+            "add {d},{d},{tmp}", "bnez {rows},6b",
+            "2:", "flw ft7,0({state})",
+            "mv {d},{src}", "li {left},4",
+            "3:",
+            "vsetivli zero,16,e32,m4,ta,ma", "vle32.v v0,({d})",
+            "addi {tmp},{d},512", "vle32.v v4,({tmp})",
+            "vsetvli {tmp},zero,e32,m8,ta,ma", "vle32.v v8,({gate})", "vfmul.vf v0,v0,ft7",
+            "vfmul.vv v0,v0,v8", "vse32.v v0,({dst})",
+            "addi {gate},{gate},128", "addi {dst},{dst},128", "addi {d},{d},1024",
+            "addi {left},{left},-1", "li {tmp},2", "bne {left},{tmp},4f",
+            "add {d},{d},{skip}", "4:", "bnez {left},3b",
+            "addi {state},{state},4", "addi {src},{src},64", "andi {d},{src},511",
+            "bnez {d},5f", "addi {src},{src},1536", "5:", "bne {dst},{end},2b", ".option pop",
+
+            one=in(reg)1f32.to_bits(), bias=in(reg)0x7ef311c3u32,
+            src=inout(reg)Q=>_, dst=inout(reg)OUT=>_, gate=inout(reg)g=>_, end=in(reg)OUT + rows * 512,
+            rows=inout(reg)rows=>_, state=inout(reg)STATE + stat_offset(0,1)=>_, left=out(reg)_, tmp=out(reg)_, d=out(reg)_, skip=in(reg)14336u32,
+        );
+    }
+}

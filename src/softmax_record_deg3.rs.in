@@ -1,0 +1,33 @@
+    // Two independent column parities of each face travel through
+    // the same degree-3 minimax kernel for 2^r on [-0.5, 0.5].
+    // L11..L13 = c1..c3, L10 = c0 = 1, L14 = 12582912 - 116.
+    // L7 = m - 116 is adjusted once per quartet, and template 3
+    // clamps t' = score' - (m - 116) against fixed L9 = 0.
+    // Three no-MAD slots isolate the scheduled subtract and clamp
+    // swaps; the 16 arithmetic words below have no NOP bubbles.
+    // L3,L5 are the two working parities; L4,L6 hold rounded values
+    // shifted into exponent bits; L1,L2 become the outputs.
+    #[inline(always)]
+    fn record_flash_pair() {
+        issue!(0x04000133); // REPLAY len=19
+        issue!(0x8f000000); // t2, scheduled T0(odd) owns MAD
+        issue!(0x8f000000); // t3, clamp swap L3 against L9
+        issue!(0x8f000000); // t4, clamp swap L5 against L9
+        issue!(0x850a3e40); // t5, L4 = L3 + L14
+        issue!(0x850a5e60); // t6, L6 = L5 + L14
+        issue!(0x850a4e12); // t7, L1 = L4 - L14
+        issue!(0x850a6e22); // t8, L2 = L6 - L14
+        issue!(0x850a3132); // t9, L3 = L3 - L1 (r even)
+        issue!(0x850a5252); // t10, L5 = L5 - L2 (r odd)
+        issue!(0x7a017041); // t11, L4 <<= 23 (k even bits)
+        issue!(0x7a017061); // t12, L6 <<= 23 (k odd bits)
+        issue!(0x840d3c10); // t13, L1 = c3 * L3 + c2
+        issue!(0x840d5c20); // t14, L2 = c3 * L5 + c2
+        issue!(0x84013b10); // t15, L1 = L1 * L3 + c1
+        issue!(0x84025b20); // t16, L2 = L2 * L5 + c1
+        issue!(0x84013a10); // t17, L1 = L1 * L3 + 1
+        issue!(0x84025a20); // t18, L2 = L2 * L5 + 1
+        issue!(0x79000414); // t19, L1 += L4 (even 2^t)
+        issue!(0x79000624); // t20, L2 += L6 (odd 2^t)
+    }
+

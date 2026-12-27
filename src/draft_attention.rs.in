@@ -1,0 +1,267 @@
+fn gqa<const H: u32>(team: &mut Team<0>, layer: u32, pos: u32, added: u32, seed: bool, width: u32) {
+    const SPLIT: bool = true;
+    let t = team.t;
+    let end = pos + added;
+    let shards = if SPLIT && end >= 512 { 3 } else { 1 };
+    let cache = CACHE + layer * 1048576;
+    // Q workers consume projected rows directly. Tiles 96..119 own
+    // two cache panels and a speculative panel, eight KV heads each.
+    // Cache the per-row sin/cos tables once for all five layers.
+    let param = PARAM + 512 + 2 * ROW + layer * LAYER + 10 * ROW;
+    let tables = 0x90000;
+    if H == 0 {
+        if t < added + if seed { 0 } else { width } {
+            let owner = if t < added { (pos % 64 + t) / 64 } else { 2 };
+            for g in 0..8 {
+                let dst = 0x60000 + t * 1024;
+                let src = Y + if seed { 0 } else { 16384 } + g * 512;
+                let peer = 96 + owner * 8 + g;
+                send(t, src, peer, dst, 512);
+                send(t, src + 4096, peer, dst + 512, 512);
+                if layer == 0 {
+                    send(t, 0x20400, peer, tables + t * 512, 512);
+                }
+            }
+        }
+        if !seed && t < 32 * shards {
+            io(t, WEIGHT, param, 512, false);
+            for r in 0..width {
+                transfer(
+                    t,
+                    0x70000 + r * 512,
+                    added + r,
+                    Y + t % 32 * 512,
+                    512,
+                    false,
+                    tt::Noc::One,
+                );
+                if layer == 0 {
+                    transfer(
+                        t,
+                        tables + r * 512,
+                        added + r,
+                        0x20400,
+                        512,
+                        false,
+                        tt::Noc::One,
+                    );
+                }
+            }
+        }
+    }
+    team.sync();
+    let group = if t >= 96 { t / 8 - 12 } else { 3 };
+    let bank = t % 8;
+    let block = pos / 64 + group;
+    let temp = group == 2;
+    let addr = if temp {
+        TEMP
+    } else {
+        cache + block % 32 * 32768
+    };
+    let first = if temp {
+        added
+    } else {
+        (block * 64).saturating_sub(pos)
+    };
+    let last = if temp {
+        added + width
+    } else {
+        added.min(block * 64 + 64 - pos)
+    };
+    if group < 3 && (!temp || !seed) && first < last {
+        let preserve = !temp && draft_preserve(block, first, pos);
+        if H == 0 {
+            io(t, WEIGHT, param + 512, 512, false);
+        }
+        if H == 0 && preserve {
+            stream_io(t, bank, addr, 0x30000, 32768, false);
+        }
+        rendezvous();
+        if H == 4 {
+            if !preserve {
+                data(0x30000, 8192).fill(0.);
+            }
+            for i in first..last {
+                let k = 0x60000 + i * 1024;
+                draft_norm(data(k, 128), data(WEIGHT, 128));
+                unsafe {
+                    crate::user::ondevice_ops::rvv::rope_rotate(k, tables + i * 512);
+                }
+                let r = if temp { i - added } else { (pos + i) % 64 };
+                for f in 0..8 {
+                    let a = 0x60000 + i * 1024 + f * 64;
+                    unsafe {
+                        crate::tt_bare::trisc2::rvv::pack_bf16_strided(
+                            data(a, 16),
+                            core::slice::from_raw_parts_mut(0x30000 as *mut u16, 8192),
+                            (f * 1024 + r / 16 * 256 + r % 16) as usize,
+                            32,
+                        );
+                        let v = 0x34000 + f / 4 * 8192 + r / 16 * 2048 + f % 4 * 512 + r % 16 * 32;
+                        ops::pack_bf16(
+                            data(a + 512, 16),
+                            core::slice::from_raw_parts_mut(v as *mut u16, 16),
+                        );
+                    }
+                }
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            stream_io(t, bank, addr, 0x30000, 32768, true);
+        }
+    } else if H == 4 && !seed && t < 32 * shards {
+        for r in 0..width {
+            let q = 0x70000 + r * 512;
+            draft_norm(data(q, 128), data(WEIGHT, 128));
+            unsafe {
+                crate::user::ondevice_ops::rvv::rope_rotate(q, tables + r * 512);
+            }
+            for f in 0..8 {
+                unsafe {
+                    ops::pack_bf16(
+                        data(0x70000 + r * 512 + f * 64, 16),
+                        core::slice::from_raw_parts_mut(
+                            (0x50000 + f * 2048 + r * 32) as *mut u16,
+                            16,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    team.sync();
+    if seed {
+        return;
+    }
+    let shard = if SPLIT { t / 32 } else { 0 };
+    let maxima = data(0x74000, 16);
+    let sums = data(0x74040, 16);
+    if t < 32 * shards {
+        let face = |r: u32, f: u32| (r / 8 * 512 + f * 128 + r % 8 * 16) * 4;
+
+        let mut alphas = [1.; 16];
+
+        let begin = end.saturating_sub(2047) / 64;
+        let stop = end.div_ceil(64);
+        let workers = tt::Barrier::new(counter(0x1b680), counter(0x1b6c0), 3).unwrap();
+        if H == 4 {
+            data(0x72000, 2048).fill(0.);
+            maxima.fill(f32::NEG_INFINITY);
+            sums.fill(0.);
+        }
+        // Shards are interleaved. Both 1 and 3 are odd, so successive
+        // blocks alternate slots while NCRISC fetches the next panel.
+        for n in 0..(stop + 1 - begin - shard).div_ceil(shards) {
+            let b = begin + shard + n * shards;
+            let slot = 0x30000 + b % 2 * 32768;
+            if H == 0 {
+                stream_io(
+                    t,
+                    t % 32 / 4,
+                    if b == stop {
+                        TEMP
+                    } else {
+                        cache + b % 32 * 32768
+                    },
+                    slot,
+                    32768,
+                    false,
+                );
+                rendezvous();
+                continue;
+            }
+            rendezvous();
+            for part in 0..3 {
+                let qk = part == 0;
+                let y = if qk { 0x58000 } else { 0x5a000 + part * 4096 };
+                hw_nvfp4::matrix_panels::<H, true, false, false, true>(
+                    workers,
+                    if qk { 0x50000 } else { 0x54000 },
+                    y,
+                    2,
+                    false,
+                    1,
+                    true,
+                    if qk { slot } else { slot + (part + 1) * 8192 },
+                    if qk { 8 } else { 4 },
+                    n == 0 && qk,
+                    5 | 2 << 16,
+                );
+                if H == 4 && qk {
+                    for r in 0..width {
+                        let (lo, hi) = draft_bounds(end, width, r, b, stop);
+                        let dst = 0x54000 + r * 32;
+                        let i = r as usize;
+                        if lo == hi {
+                            // The oldest panel can be entirely outside this row's window.
+                            for f in 0..4 {
+                                data(dst + f * 2048, 8).fill(0.);
+                            }
+                            alphas[i] = 1.;
+                            continue;
+                        }
+                        let (m, s) = unsafe {
+                            edge_row(y + face(r, 0), dst, lo, hi - lo, maxima[i])
+                        };
+                        let alpha = ops::exp(ops::sub(maxima[i], m));
+                        sums[i] = ops::madd(sums[i], alpha, s);
+                        maxima[i] = m;
+                        alphas[i] = alpha;
+                    }
+                } else if H == 4 {
+                    for r in 0..width {
+                        unsafe {
+                            crate::user::ondevice_ops::rvv::accumulate_4x16(
+                                (0x72000 + r * 512 + (part - 1) * 256) as *mut f32,
+                                (y + face(r, 0)) as *const f32,
+                                alphas[r as usize],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        rendezvous();
+        // O occupies 8192 bytes followed by 16 maxima and 16 sums.
+        // The staging window is idle until the next projection. Never
+        // merge into either KV slot while shard zero can still be reading.
+        if H == 0 && shards > 1 && shard != 0 {
+            send(t, 0x72000, t % 32, 0x110000 + shard * 0x3000, 8320);
+        }
+    }
+    team.sync();
+    if t < 32 {
+        if H == 4 {
+            for r in 0..width {
+                let i = r as usize;
+                for peer in 1..shards {
+                    let base = 0x110000 + peer * 0x3000;
+                    let other = data(base + 8192, 32);
+                    let m = maxima[i].max(other[i]);
+                    let a = ops::exp(ops::sub(maxima[i], m));
+                    let b = ops::exp(ops::sub(other[i], m));
+                    unsafe {
+                        crate::user::ondevice_ops::rvv::update_128(
+                            data(0x72000 + r * 512, 128),
+                            data(base + r * 512, 128),
+                            a,
+                            b,
+                        );
+                    }
+                    sums[i] = ops::madd(sums[i], a, ops::mul(other[i + 16], b));
+                    maxima[i] = m;
+                }
+                scale(0x72000 + r * 512, 128, ops::div(1., sums[r as usize]));
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            for r in 0..width {
+                send(t, 0x72000 + r * 512, r, Y + t * 512, 512);
+            }
+        }
+    }
+    team.sync();
+}

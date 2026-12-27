@@ -1,0 +1,40 @@
+    // BRISC owns NoC 1 between the flash barriers. Use the same lane and
+    // acknowledged transaction ID as scatter_rows. Each scatter consists
+    // entirely of disjoint L1 writes, at most 32 before draining the ID.
+    const ATTN_SEND: u32 = 0xffb30800;
+    #[inline(always)]
+    fn attn_xy(tile: u32) -> u32 {
+        (tile % 12 + if tile % 12 < 7 { 1 } else { 3 }) | ((tile / 12 + 2) << 6)
+    }
+    #[inline(never)]
+    fn attn_drain() {
+        unsafe {
+            while ((ATTN_SEND - 0x5bc) as *const u32).read_volatile() & 255 != 0 {}
+        }
+        crate::tt_bare::fence();
+    }
+    #[inline(always)]
+    fn attn_register(off: u32, v: u32) {
+        unsafe { crate::tt_bare::dataflow::write_command(ATTN_SEND, off, v) }
+    }
+    #[inline(never)]
+    fn attn_begin(t: u32) {
+        crate::tt_bare::fence();
+        attn_drain();
+        attn_register(4, 0);
+        attn_register(8, attn_xy(t));
+        attn_register(16, 0);
+        attn_register(24, 1 << 10);
+        attn_register(28, 0x12);
+        attn_register(36, 0);
+    }
+    #[inline(never)]
+    fn attn_packet(src: u32, peer: u32, dst: u32, bytes: u32) {
+        attn_register(0, src);
+        attn_register(12, dst);
+        attn_register(20, attn_xy(peer));
+        attn_register(32, bytes);
+        crate::tt_bare::fence();
+        attn_register(64, 1);
+        unsafe { while ((ATTN_SEND + 64) as *const u32).read_volatile() != 0 {} }
+    }

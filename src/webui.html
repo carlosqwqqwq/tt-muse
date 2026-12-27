@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse · Glimmer 1.5</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:dark;--line:#303336;--accent:#b7efce;--muted:#a6acae}
+body{margin:0;background:#111415;color:#f0f3ef;font:15px/1.55 system-ui,sans-serif}
+header,footer,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding:14px 22px;border-bottom:1px solid var(--line);background:#151819}
+#app{display:flex;flex-direction:column;height:100dvh}main{display:flex;flex:1;min-height:0}
+section{display:flex;flex:1;flex-direction:column;min-width:0}
+aside{width:335px;padding:20px;background:#191c1e;border-left:1px solid var(--line);overflow:auto}
+#thread{flex:1;overflow:auto;padding:20px}
+article,#welcome,footer,#metrics{max-width:780px;margin:auto;width:100%}
+article{padding:16px 0;overflow-wrap:anywhere}
+article div,pre{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere}
+article b,summary,h3{color:var(--accent);font-size:14px}
+.user{background:#212728;margin:12px auto;padding:14px 18px;border-radius:16px}
+.user b{color:#d2d6d6}
+details{margin:10px 0;color:var(--muted);border-left:2px solid #45574f;padding-left:14px}
+summary,button,select,input[type=range]{cursor:pointer}
+button,textarea,select,input{font:inherit;color:inherit;background:#23272a;border:1px solid #383e40;border-radius:9px;padding:8px 12px;accent-color:var(--accent);max-width:100%}
+button:hover{border-color:var(--accent)}button:disabled{opacity:.45}
+.primary{background:var(--accent);color:#163428;font-weight:650}
+textarea{resize:vertical;width:100%;display:block}
+label{display:block;margin:13px 0;font-size:14px;color:#c3cbc9}
+aside input:not([type=checkbox]),select{display:block;width:100%;padding:5px}
+output{float:right;color:var(--accent);font-variant-numeric:tabular-nums}
+small,#metrics,#health{font-size:12px;color:var(--muted)}
+#health{margin-right:auto;border:1px solid var(--line);padding:4px 10px;border-radius:20px}
+#health.ok{color:var(--accent)}
+#tools,pre{font:13px/1.5 monospace}
+#welcome{margin:12vh auto;color:var(--muted)}h1{color:#fff;letter-spacing:-.04em;font-size:clamp(26px,4vw,42px);margin:8px 0}
+#dock{padding:0 16px 14px}footer{background:#1c2022;border:1px solid #383e40;border-radius:18px;padding:10px}
+#prompt{background:transparent;border:0;min-height:62px}
+#metrics{padding:8px 0;text-align:center}
+img{max-width:100px;max-height:100px;border-radius:10px}
+#preview button{padding:4px}#stop{color:#ffbeb9}
+#notice{color:#ffbeb9;text-align:center}
+@media(max-width:760px){aside{position:fixed;inset:0 0 0 auto;width:min(92vw,350px);box-shadow:-15px 0 100px #0009}header{padding:9px;gap:6px}button{padding:7px}#health{order:4}#thread{padding:14px}}
+</style>
+<div id="app">
+<header><strong>✳ Muse</strong><span id="health">Connecting…</span><button id="reset">New chat</button><button id="toggle">Parameters</button></header>
+<main><section>
+<div id="thread"><div id="welcome">GLIMMER 1.5 &nbsp; / &nbsp; 30B NVFP4<h1>What’s on your mind?</h1>Ask a question or enable a function in Parameters to try a tool call.</div></div>
+<div id="dock">
+<div id="notice" role="alert"></div>
+<footer>
+<div id="preview" class="row"></div>
+<textarea id="prompt" rows="2" placeholder="Message Muse…" aria-label="Message"></textarea>
+<input type="file" hidden multiple accept="image/*" id="file"><button id="attach">＋ Image</button>
+<small style="margin-right:auto">Shift + Enter for newline</small>
+<button id="stop" hidden>Stop</button><button class="primary" id="send">Send ↑</button>
+</footer>
+<div id="metrics">TTFT — · Prefill — · Decode — · Context —</div>
+</div></section>
+<aside id="panel">
+<div class="row"><strong style="margin-right:auto">Parameters</strong><button id="close">Close</button></div>
+<label>System prompt<textarea rows="3" id="system" placeholder="Optional instructions"></textarea></label>
+<label>Reasoning effort<select id="reasoning"><option>low</option><option selected>medium</option><option>high</option><option>xhigh</option></select></label>
+<div class="row" id="presets"></div>
+<div id="ranges"></div>
+<label>Max tokens<input id="max" type="number" min="1" value="1024"></label>
+<label>Seed<input id="seed" inputmode="numeric" placeholder="Random"></label>
+<label>Stop sequences<textarea rows="2" id="stops" placeholder="One per line"></textarea></label>
+<h3>Tool calling</h3>
+<label><input id="enable" type="checkbox"> Enable functions</label>
+<select id="choice" aria-label="Tool choice"><option>auto</option><option>required</option><option>none</option></select>
+<label>Tools JSON<textarea id="tools" rows="14" spellcheck="false">[{
+  "type":"function",
+  "function":{"name":"run_js","description":"Execute JavaScript code in the user's browser and return console logs and the evaluated result.","parameters":{"type":"object","properties":{"code":{"type":"string","description":"JavaScript expression or statements to evaluate"}},"required":["code"]}}
+},{
+  "type": "function",
+  "function": {
+    "name": "get_weather",
+    "description": "Get current weather",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "city": {"type":"string"}
+      },
+      "required": ["city"]
+    }
+  }
+}]</textarea></label>
+<label><input type="checkbox" autocomplete="off" id="autojs"> Auto-run run_js</label>
+<small>Only enable for trusted prompts. Runs up to five tool turns per message and sends the results to the model.</small>
+</aside></main></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+function add(parent,tag,text=''){
+ const el=document.createElement(tag);el.textContent=text;parent.append(el);return el
+}
+const ranges={temperature:[0,2,.05],top_p:[0,1,.01],top_k:[0,200,1],min_p:[0,1,.01],repetition_penalty:[.5,2,.01],presence_penalty:[-2,2,.1],frequency_penalty:[-2,2,.1]};
+for(const [key,[min,max,step]] of Object.entries(ranges)){
+ const label=add($('ranges'),'label',key.replaceAll('_',' ')),val=add(label,'output'),input=add(label,'input');
+ Object.assign(input,{id:key,type:'range',min,max,step});input.oninput=()=>val.value=input.value
+}
+for(const [name,values] of Object.entries({Greedy:[0,1,0,0,1,0,0],Balanced:[.7,.95,40,0,1,0,0],Creative:[1.1,.98,80,.03,1.05,.1,0]})){
+ add($('presets'),'button',name).onclick=()=>Object.keys(ranges).forEach((k,i)=>{$(k).value=values[i];$(k).oninput()})
+}
+$('presets').children[1].click();
+$('panel').hidden=innerWidth<=760;
+$('toggle').onclick=()=>$('panel').hidden=!$('panel').hidden;
+$('close').onclick=()=>$('panel').hidden=true;
+let historyList=[],images=[],controller,pending=false,capacity='—';
+async function health(){
+ try{const h=await (await fetch('/health')).json();capacity=h.max_context;
+ $('health').textContent='● Online · '+h.kv_mode+' · '+capacity/1024+'K';$('health').className='ok'}
+ catch{$('health').textContent='Offline';$('health').className=''}
+}
+health();setInterval(health,15000);
+function preview(){
+ $('preview').replaceChildren();
+ images.forEach((src,i)=>{const b=add($('preview'),'button','× ');add(b,'img').src=src;b.onclick=()=>{images.splice(i,1);preview()}})
+}
+function attach(files){
+ for(const f of files)if(f.type.startsWith('image/')){
+ const r=new FileReader();r.onload=()=>{images.push(r.result);preview()};r.readAsDataURL(f)}
+}
+$('attach').onclick=()=>$('file').click();
+$('file').onchange=e=>{attach(e.target.files);e.target.value=''};
+document.ondragover=e=>e.preventDefault();
+document.ondrop=e=>{e.preventDefault();attach(e.dataTransfer.files)};
+const scrollEnd=()=>$('thread').scrollTop=$('thread').scrollHeight;
+function bubble(title,user=false){
+ $('welcome').hidden=true;const a=add($('thread'),'article');if(user)a.className='user';add(a,'b',title);return a
+}
+function controls(){
+ $('send').disabled=!!controller||pending;$('stop').hidden=!controller;$('reset').disabled=!!controller
+}
+$('reset').onclick=()=>{
+ historyList=[];images=[];pending=false;preview();controls();
+ document.querySelectorAll('article').forEach(a=>a.remove());$('welcome').hidden=false;
+ $('metrics').textContent='';$('notice').textContent='';$('prompt').value=''
+};
+$('stop').onclick=()=>controller?.abort();
+$('prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click()}};
+$('send').onclick=()=>generate(true);
+let autoTurns=0;
+function evaluateInBrowser(code){
+ // A fresh opaque origin and a disposable worker isolate each invocation.
+ function evaluate({data:code}){
+  const logs=[];
+  const show=x=>typeof x==='string'?x:JSON.stringify(x,(_,v)=>typeof v==='bigint'?String(v):v)??String(x);
+  const console={log:(...args)=>{logs.push(args.map(show).join(' '))}};
+  try{
+   let fn;
+   try{fn=Function('console','"use strict";return (\n'+code.replace(/;\s*$/,'')+'\n)')}
+   catch{fn=Function('console','"use strict";\n'+code)}
+   logs.push('Result: '+show(fn(console)))
+  }catch(e){logs.push('Error: '+String(e))}
+  postMessage(logs.join('\n').slice(0,16000))
+ }
+ return new Promise(resolve=>{
+  const frame=document.createElement('iframe');
+  frame.hidden=true;frame.setAttribute('sandbox','allow-scripts');
+  const finish=value=>{
+   clearTimeout(timer);window.removeEventListener('message',receive);frame.remove();resolve(value)
+  };
+  const receive=e=>{if(e.source===frame.contentWindow&&typeof e.data==='string')finish(e.data.slice(0,16000))};
+  const timer=setTimeout(()=>finish('Error: execution timed out'),3500);
+  window.addEventListener('message',receive);
+  frame.srcdoc=`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src blob:">
+   <script>
+    const worker=new Worker(URL.createObjectURL(new Blob([${JSON.stringify("onmessage="+evaluate.toString())}],{type:'text/javascript'})));
+    function done(s){worker.terminate();parent.postMessage(s,'*')}
+    worker.onmessage=e=>done(String(e.data));worker.onerror=()=>done('Error: worker failed');
+    setTimeout(()=>done('Error: execution timed out'),3000);
+    onmessage=e=>{if(e.source===parent)worker.postMessage(e.data)}
+   <\/script>`;
+  frame.onload=()=>frame.contentWindow?.postMessage(code,'*');
+  document.body.append(frame)
+ })
+}
+function toolForm(a,calls){
+ pending=true;
+ const buttons=[],runners=[];
+ const inputs=calls.map(c=>{
+  const f=c.function;
+  let code;
+  if(f.name==='run_js'){try{code=JSON.parse(f.arguments).code}catch{}}
+  add(a,'strong',f.name);add(a,'pre',typeof code==='string'?code:f.arguments);
+  const t=add(a,'textarea');t.placeholder='Result for '+f.name;
+  if(typeof code==='string'){
+   const run=add(a,'button','Run JS in Browser & Reply');
+   buttons.push(run);
+   const execute=async()=>{
+    run.disabled=true;
+    t.value=await evaluateInBrowser(code);
+    run.disabled=false
+   };
+   runners.push(execute);
+   run.onclick=async()=>{await execute();submit.click()}
+  }
+  return t
+ });
+ const submit=add(a,'button','Send Tool Result');
+ submit.onclick=()=>{
+  if(!submit.isConnected||buttons.some(b=>b.disabled)||inputs.some(t=>!t.value.trim()))return;
+  calls.forEach((c,i)=>historyList.push({role:'tool',tool_call_id:c.id,name:c.function.name,content:inputs[i].value}));
+  inputs.forEach(t=>t.disabled=true);buttons.forEach(b=>b.remove());submit.remove();pending=false;generate(false)
+ };
+ if($('autojs').checked&&autoTurns<5&&runners.length===calls.length){
+  autoTurns++;
+  Promise.all(runners.map(run=>run())).then(()=>submit.click())
+ }
+}
+async function generate(user){
+ if(controller)return;
+ if(user)autoTurns=0;
+ $('notice').textContent='';
+ let a,answer;
+ try{
+ const body={model:'muse-glimmer-1.5-30b-nvfp4',stream:true,stream_options:{include_timings:true},max_tokens:+$('max').value,reasoning_effort:$('reasoning').value,stop:$('stops').value.split('\n').filter(Boolean)};
+ for(const k in ranges)body[k]=+$(k).value;
+ if($('seed').value)body.seed=$('seed').value;
+ if($('enable').checked){body.tools=JSON.parse($('tools').value);body.tool_choice=$('choice').value}
+ if(user){
+ const text=$('prompt').value;if(!text.trim()&&!images.length)return;
+ const u=bubble('You',true);add(u,'div',text);for(const src of images)add(u,'img').src=src;
+ const content=images.length?[{type:'text',text},...images.map(url=>({type:'image_url',image_url:{url}}))]:text;
+ historyList.push({role:'user',content});$('prompt').value='';images=[];preview()
+ }
+ body.messages=$('system').value?[{role:'system',content:$('system').value},...historyList]:historyList;
+ controller=new AbortController();controls();
+ $('metrics').textContent='Waiting for first token…';scrollEnd();
+ const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller.signal});
+ if(!res.ok)throw Error((await res.json()).error.message);
+ a=bubble('Muse');const thinking=add(a,'details');thinking.hidden=true;add(thinking,'summary','Thinking / Reasoning');
+ const trace=add(thinking,'div');answer=add(a,'div');
+ const calls=[],reader=res.body.pipeThrough(new TextDecoderStream()).getReader();
+ let buffer='',done=false;
+ while(!done){
+ const part=await reader.read();if(part.done)throw Error('Stream interrupted');
+ buffer+=part.value;const frames=buffer.split('\n\n');buffer=frames.pop();
+ for(const frame of frames){
+ const data=frame.slice(6);if(data==='[DONE]'){done=true;break}
+ const j=JSON.parse(data),d=j.choices[0].delta;
+ if(d.reasoning_content){thinking.hidden=false;trace.append(d.reasoning_content)}
+ if(d.content)answer.append(d.content);
+ for(const {index,...call} of d.tool_calls||[])calls[index]=call;
+ if(j.timings){
+ const t=j.timings;
+ const tree=t.tree_mode && t.tree_mode!=='off'?' · Tree '+t.tree_mode+' · '+t.acceptance_avg.toFixed(2)+' accepted/step':'';
+ const line='TTFT '+Math.round(t.ttft_ms)+' ms · Prefill '+t.prefill_tok_s.toFixed(1)+' tok/s · Decode '+t.decode_tok_s.toFixed(1)+' tok/s · Context '+j.usage.total_tokens+' / '+capacity+tree;
+ $('metrics').textContent=line;if(j.choices[0].finish_reason)add(a,'small',line)
+ }
+ scrollEnd()
+ }}
+ const msg={role:'assistant',content:answer.textContent,reasoning_content:trace.textContent};
+ if(calls.length){msg.tool_calls=calls;toolForm(a,calls)}
+ historyList.push(msg)
+ }catch(err){
+ $('notice').textContent=err.name==='AbortError'?'Generation stopped':err.message;
+ if(controller&&user){
+ const last=historyList.pop();$('prompt').value=typeof last.content==='string'?last.content:last.content[0].text;
+ if(Array.isArray(last.content)){images=last.content.slice(1).map(p=>p.image_url.url);preview()}
+ }
+ if(controller&&!user){const retry=add(bubble('Tool results ready'),'button','Retry');retry.onclick=()=>{retry.remove();generate(false)}}
+ }finally{controller=null;controls();scrollEnd()}
+}
+</script>
+</html>

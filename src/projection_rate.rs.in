@@ -1,0 +1,68 @@
+    // Only O (8 panels), Gate/Up (13 paired panels) and Down (39 panels)
+    // use these readers. The many-layer and QKV schedules are unchanged.
+    #[inline(never)]
+    fn read_assist(t:u32,w:u32,k:u32,owner:u32,n:u32,raw:u32,id:u32) {
+        let off=assist_panel(owner,k,k==13,n);
+        panel_read(t,owner%8,(Cadence::port(owner),w+off*18432,18432),panel(raw)+2048,id);
+    }
+
+    // H0 fetches one raw panel ahead. A helper cannot rewrite its 64 KiB
+    // slot until the previous consumer retired the peer read. Each job
+    // publishes one completion to exactly one consumer.
+    #[inline(never)]
+    fn assist_feed(cadence:Cadence,t:u32,w:u32,k:u32,paired:bool,workers:tt::Barrier) {
+        let count=cadence.jobs(k << paired as u32);
+        let fetch=|job:u32| {
+            let owner=local_group(Cadence::owner(t,job));
+            read_assist(t,w,k,owner,cadence.visit(job),job,1+job%2);
+        };
+        fetch(0);
+        for job in 0..count {
+            panel_wait(1+job%2);
+            counter(ASSIST+Cadence::slot(job)*64).wait(job/8);
+            workers.wait();
+            if job+1<count {fetch(job+1);}
+            workers.wait();
+            direct_credit(t,Cadence::owner(t,job),ASSIST,2,X_REPLY);
+        }
+    }
+
+    // The local raw-panel read uses 0x10000..0x1a000. Remote W uses the
+    // other slot while the preceding matrix is live. Only after that
+    // matrix gate can a local expansion write the high slot again.
+    #[inline(never)]
+    fn assist_dma(cadence:Cadence,t:u32,w:u32,k:u32,paired:bool,workers:tt::Barrier,bfp:bool) {
+        let count=k << paired as u32;
+        let owner=local_group(t);
+        let mut reader=Reader::new(t);
+        let mut previous_remote=false;
+        let jobs=cadence.jobs(count);
+        for n in 0..=count {
+            if n>0 {
+                if !previous_remote {
+                    workers.wait();
+                    workers.wait();
+                }
+                workers.wait();
+            }
+            if n<count {
+                previous_remote=reader.next(cadence,n);
+                if previous_remote {
+                    let slot=Reader::slot(t);
+                    let from=Reader::source(t);
+                    counter(ASSIST).wait(reader.epoch());
+                    let bytes = if bfp { PANEL8 } else { 65536 };
+                    panel_read_xy(t,projection_xy(from),0x20000+slot*65536,bytes,reader.right(),1);
+                    panel_wait(1);
+                    if reader.again(jobs) {
+                        direct_credit(t,from,ASSIST+slot*64,2,X_REPLY);
+                    }
+                } else {
+                    read_assist(t,w,k,owner,n,n,1);
+                    panel_wait(1);
+                }
+            }
+            if n>0 {workers.wait();}
+        }
+    }
+

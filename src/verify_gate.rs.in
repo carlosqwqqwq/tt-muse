@@ -1,0 +1,35 @@
+// Normalize D by an exact power of two before forming D + D*exp(-g).
+// This keeps the reciprocal's operand normal even for a large prefix
+// and the clamped negative gate. The numerator uses the same scale.
+#[inline(never)]
+unsafe fn verify_gate(x: &mut [f32], gate: &[f32], d: f32) {
+    let scale = f32::from_bits((254 - (d.to_bits() >> 23)) << 23);
+    let constants = [80., core::f32::consts::LOG2_E, HI, LO, 1., mul(d, scale), scale];
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "flw ft0,0({c})", "flw ft1,4({c})", "flw ft2,8({c})", "flw ft3,12({c})",
+            "flw ft4,16({c})", "flw ft5,20({c})", "flw ft6,24({c})", "fneg.s fa0,ft0",
+            "2:", "vsetvli {vl},{n},e32,m8,ta,ma",
+            "vle32.v v0,({g})", "vfneg.v v0,v0",
+            "vfmin.vf v0,v0,ft0", "vfmax.vf v24,v0,fa0",
+            "vfmul.vf v8,v24,ft1", "vfcvt.x.f.v v8,v8", "vfcvt.f.x.v v0,v8",
+            "vfnmsac.vf v24,ft2,v0", "vfnmsac.vf v24,ft3,v0",
+            "li {a},127", "vadd.vx v8,v8,{a}", "vsll.vi v8,v8,23",
+            "flw ft7,0({p})", "vfmv.v.f v16,ft7", "addi {a},{p},4",
+            "3:", "flw ft7,0({a})", "vfmul.vv v16,v16,v24", "vfadd.vf v16,v16,ft7",
+            "addi {a},{a},4", "bne {a},{end},3b", "vfmul.vv v16,v16,v8",
+            "vfmv.v.f v0,ft5", "vfmacc.vf v0,ft5,v16",
+            "li {a},0x7ef311c3", "vrsub.vx v8,v0,{a}", "li {a},4",
+            "4:", "vfmv.v.f v24,ft4", "vfnmsac.vv v24,v0,v8", "vfmacc.vv v8,v24,v8",
+            "addi {a},{a},-1", "bnez {a},4b",
+            "vle32.v v16,({x})", "vfmul.vf v16,v16,ft6", "vfmul.vv v24,v16,v8",
+            "vfnmsac.vv v16,v0,v24", "vfmacc.vv v24,v16,v8", "vse32.v v24,({x})",
+            "sub {n},{n},{vl}", "slli {vl},{vl},2", "add {x},{x},{vl}", "add {g},{g},{vl}",
+            "bnez {n},2b", ".option pop",
+            c=in(reg)constants.as_ptr(), p=in(reg)POLY.as_ptr(), end=in(reg)POLY.as_ptr().add(8),
+            x=inout(reg)x.as_mut_ptr()=>_, g=inout(reg)gate.as_ptr()=>_,
+            n=inout(reg)x.len()=>_, vl=out(reg)_, a=out(reg)_,
+        );
+    }
+}

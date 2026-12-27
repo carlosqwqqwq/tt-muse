@@ -1,0 +1,153 @@
+pub(crate) fn independent<const H: u32, const WIDTH: u32>(
+    team: &mut Team<WIDTH>,
+    b: u32,
+    l: u32,
+    pos: u32,
+    single_block: bool,
+) {
+    use super::super::fpu_attn as f;
+    let t = team.t;
+    let g = t / b % 2;
+    let rank = t / (2 * b);
+    let root = t % (2 * b);
+    let s = t % b;
+    let block = pos / 64;
+    let bank = packed_bank(l, g, block);
+    let addr = stream_kv(b, s, l, block);
+    let lo = if l % 4 == 3 {
+        0
+    } else {
+        pos.saturating_sub(2047) / 64
+    };
+    let blocks = block + 1 - lo;
+    let parts = batch_parts(b, blocks);
+    // KV leaders process one new row while separate tiles rotate the
+    // query heads and apply the sigmoid. No cache data crosses streams.
+    let ranks = ((119-root) / (2*b)).min(16);
+    if rank == 0 {
+        let key = Y + 16384 + g * 512;
+        if H == 0 && t >= b {
+            for a in [key, key + 1024, 0x1c800] {
+                transfer(t, a, s, a, 512, false, One);
+            }
+        }
+        rendezvous();
+        if H == 4 {
+            scale(key, 128, data(S, 8)[1]);
+            scale(key + 1024, 128, data(S, 8)[2]);
+            rotate_head(key, l % 4 != 3, false, 0x1c800);
+        }
+        rendezvous();
+        if H == 4 {
+            let buf =
+                unsafe { core::slice::from_raw_parts_mut(0xd4000 as *mut u8, BLOCK as usize) };
+            if pos % 64 == 0 && (l % 4 == 3 || pos < 2048) {
+                buf.fill(0);
+            }
+            f::append8(
+                buf,
+                (pos % 64) as usize,
+                data(key, 128),
+                data(key + 1024, 128),
+            );
+        }
+        rendezvous();
+    } else if rank <= ranks {
+        let index = rank - 1;
+        let first = index * 16 / ranks;
+        let n = (index + 1) * 16 / ranks - first;
+        let off = (g * 16 + first) * 512;
+        if H == 0 && t >= b {
+            for a in [Y + off, Y + 18432 + off] {
+                transfer(t, a, s, a, n * 512, false, One)
+            }
+            transfer(t, 0x1c800, s, 0x1c800, 512, false, One)
+        }
+        rendezvous();
+        if H == 2 {
+            hw_nvfp4::load_inputs(Y + 18432 + off, 0, 2);
+        }
+        if H == 2 || H == 3 {
+            tt::Barrier::new(counter(0x1b680), counter(0x1b6c0), 2)
+                .unwrap()
+                .wait();
+        }
+        if H == 3 {
+            hw_nvfp4::sigmoid(f::LEFT, n, data(S, 8)[3]);
+        }
+        if H == 4 {
+            scale(Y + off, n * 128, data(S, 8)[0]);
+            for i in 0..n {
+                rotate_head(Y + off + i * 512, l % 4 != 3, true, 0x1c800)
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            let dst = s + off / 8192 * b;
+            send(t, Y + off, dst, f::Q + off, n * 512);
+            send(t, f::LEFT, dst, f::G + off, n * 512);
+        }
+    }
+    if H == 0 && rank < parts {
+        for i in 0..4 {
+            unsafe { ((f::CTRL + i * 64) as *mut u32).write_volatile(0) }
+        }
+    }
+    team.sync();
+    if rank == 0 {
+        if H == 0 && blocks != 1 {
+            f::batch_io(t, bank, addr, 0xd4000, BLOCK, true)
+        }
+    } else if H == 0 && rank < parts {
+        let q = f::Q + g * 8192;
+        transfer(t, q, root, q, 8192, false, One);
+    }
+    if !single_block {
+        team.sync();
+    }
+    if rank < parts {
+        let (begin, end) = batch_range(rank, parts, blocks);
+        if H != 1 {
+            let job = f::Job {
+                layer: l,
+                start: pos,
+                tokens: 1,
+                first: (lo + begin) * 64,
+                blocks: end - begin,
+                bank: b,
+                address: s,
+                leader: (blocks == 1) as u32,
+                rows: 1,
+                cols: 1,
+                partial: 1,
+                shards: 1,
+            };
+            unsafe { f::decode::<H, true, DefaultCache>(t, job, g, ATTENTION_PHASES) }
+        }
+        rendezvous();
+        if H == 0 && rank != 0 {
+            send(t, f::STATE, root, f::MERGE_STATS + (rank - 1) * 192, 192);
+            send(t, f::OUT, root, f::MERGE + (rank - 1) * 8192, 8192);
+        }
+    }
+    if !single_block {
+        team.sync();
+    }
+    if rank == 0 {
+        if H == 4 {
+            unsafe {
+                for slot in 0..parts - 1 {
+                    f::reduce_decode(g, false, slot)
+                }
+                f::reduce_decode(g, true, 0)
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            for i in 0..4 {
+                send(t, f::OUT + i * 2048, g * 4 + i, 0x58000 + s * 2048, 2048)
+            }
+        }
+    }
+    team.sync();
+}

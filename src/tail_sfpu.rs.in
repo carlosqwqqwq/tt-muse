@@ -1,0 +1,1039 @@
+// Appended to engine::device only for exact suffix images. A group of up
+// to eight consecutive tokens shares each compressed weight panel. Keep
+// Decode's lane cuts, order of FP32 adds, RMS reductions, and per-token
+// attention (including incremental K exponent rebasing) intact.
+pub mod tail_sfpu {
+    use super::super::super::prefill_tail::sfpu_destination;
+    use super::*;
+
+    const X: u32 = 0x20000;
+    const PITCH: u32 = 19968 * 4;
+    const PARTS: u32 = 0xbc000;
+    const SAVED: u32 = 0xc9000;
+    const SUMS: u32 = 0xcd000;
+    const DIVISORS: u32 = R + 8 * 1024;
+    const ROTARY: u32 = R + 0x2400;
+    const ROW: u32 = R + 0x4000;
+    const _: () = {
+        assert!(X + 8 * PITCH <= PARTS);
+        assert!(PARTS + 8 * 3 * 2048 <= SAVED);
+        assert!(Y + 17 * 2048 <= SAVED);
+        assert!(SAVED + 8 * 2048 <= SUMS);
+        assert!(SUMS + 26 * 64 <= 0xd1000);
+        assert!(DIVISORS + 256 <= ROTARY && ROTARY + 8 * 512 <= ROW);
+        assert!(ROW + 8 * 16384 <= 0x180000);
+    };
+
+    // Up to eight independent rows, each at most 1024 bytes. Keep
+    // one transaction ID per row and drain before reusing local storage.
+    #[inline(never)]
+    fn send_rows(t: u32, b: u32, src: u32, stride: u32, peer: u32, dst: u32, pitch: u32, n: u32) {
+        unsafe {
+            tt::transfers_on(t, One, |q| {
+                for r in 0..b {
+                    let target = Peer::new(peer, loc(dst + r * pitch, n)).unwrap();
+                    let _ = q.write(One, loc(src + r * stride, n), target).unwrap();
+                }
+            })
+        }
+    }
+
+    #[inline(never)]
+    fn project<const H: u32>(t: u32, b: u32, p: u32, k: u32, groups: u32, serial: &mut u32) {
+        let lane = t / 8;
+        let start = boundary(lane, groups, k, false);
+        let stop = boundary(lane + 1, groups, k, false);
+        for i in start..stop {
+            let base = ring(*serial);
+            *serial += 1;
+            if H == 2 {
+                counter(0x1b500).wait(*serial);
+            }
+            let last = i + 1 == stop || i % k == k - 1;
+            hw_nvfp4::direct_dot_batch::<H>(
+                b,
+                base,
+                X + i % k * 2048,
+                i == start,
+                i == start || i % k == 0,
+                last,
+                local_gate::<1>(),
+            );
+            if H == 2 {
+                counter(0x1b540).swap(*serial);
+            }
+            if last && H == 0 {
+                let stripe = i / k * 8 + t % 8;
+                let (owner, slot, part) = sfpu_destination(p, stripe, lane, groups, k);
+                send_rows(
+                    t,
+                    b,
+                    0x10000,
+                    256,
+                    owner,
+                    PARTS + part * 2048 + slot * 256,
+                    3 * 2048,
+                    256,
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn fold(t: u32, b: u32, p: u32, k: u32, groups: u32) {
+        let size = match p {
+            0 => 2048,
+            2 => 1536,
+            _ => 1024,
+        };
+        for r in 0..b {
+            unsafe {
+                crate::tt_bare::trisc2::rvv::copy_f32(
+                    PARTS + r * 3 * 2048,
+                    data(SAVED + r * 2048, size / 4),
+                    size,
+                );
+            }
+        }
+        // O/Down have two owners per group. Each owns 4 strips. Gate/Up
+        // has 6 strips on one tile, potentially from different split groups.
+        for lane in 1..15 {
+            let panel = boundary(lane, groups, k, false);
+            if panel % k == 0 {
+                continue;
+            }
+            let group = panel / k;
+            let offset = match p {
+                0 if t == group => 0,
+                2 if t / 8 == group % 13 => group / 13 * 256,
+                1 | 3 if t / 2 == group => 0,
+                _ => continue,
+            };
+            let (_, _, part) = sfpu_destination(p, group * 8, lane, groups, k);
+            let n = if p == 2 { 64 } else { size / 4 };
+            for r in 0..b {
+                ops::residual_add(
+                    data(SAVED + r * 2048 + offset, n),
+                    data(PARTS + (r * 3 + part) * 2048 + offset, n),
+                );
+            }
+        }
+    }
+
+    // TRISC2. Each of the 26 owners sends all of its partial sums
+    // in one 64-byte slot. Accumulate owners in Decode order, with
+    // one independent vector lane per token. Use the same corrected
+    // division by 6656, four root updates and corrected reciprocal
+    // as inverse_rms(). The last two FMAs are div(1,root)'s correction.
+    #[inline(never)]
+    fn inverse_rows(base: u32, b: u32, post: bool) {
+        use super::super::super::prefill_tail::SUFFIX_RECIP_WIDTH;
+        unsafe {
+            core::arch::asm!(
+                ".option push",".option arch,+f,+zve32f",
+                "fmv.w.x ft0,{inv}", "fmv.w.x ft1,{eps}",
+                "fmv.w.x ft2,{half}", "fmv.w.x ft3,{onehalf}", "fmv.w.x ft4,{one}",
+                "fmv.w.x ft5,{width}", "vsetvli zero,{b},e32,m2,ta,ma",
+                "vmv.v.i v4,0","2:","vle32.v v8,({p})","addi {p},{p},64",
+                "vfadd.vv v4,v4,v8","bne {p},{end},2b",
+                "vfmul.vf v8,v4,ft0","vfnmsac.vf v4,ft5,v8","vfmacc.vf v8,ft0,v4",
+                "vfadd.vf v4,v8,ft1",
+                "vsrl.vi v8,v4,1", "vrsub.vx v8,v8,{root}",
+                "vfmul.vf v12,v4,ft2",
+                "li {count},4", "3:", "vfmul.vv v16,v8,v8", "vfmv.v.f v20,ft3",
+                "vfnmsac.vv v20,v16,v12", "vfmul.vv v8,v8,v20", "addi {count},{count},-1", "bnez {count},3b",
+                "vfmul.vv v16,v8,v4", "vfmul.vf v8,v8,ft2", "vfnmsac.vv v4,v16,v16",
+                "vfmacc.vv v16,v8,v4", "vrsub.vx v8,v16,{div}",
+                "li {count},5", "4:", "vfmv.v.f v12,ft4", "vfnmsac.vv v12,v8,v16",
+                "vfmacc.vv v8,v8,v12", "addi {count},{count},-1", "bnez {count},4b",
+                "vse32.v v8,({out})",".option pop",
+                inv=in(reg)SUFFIX_RECIP_WIDTH.to_bits(),width=in(reg)6656f32.to_bits(),
+                eps=in(reg)(if post {1e-8f32}else{1e-5f32}).to_bits(),
+                half=in(reg)0.5f32.to_bits(), onehalf=in(reg)1.5f32.to_bits(),
+                one=in(reg)1f32.to_bits(), root=in(reg)0x5f375a86u32, div=in(reg)0x7ef311c3u32,
+                p=inout(reg)base=>_,end=in(reg)base+26*64,b=in(reg)b,out=in(reg)base+32,
+                count=out(reg) _,options(nostack)
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn norms<const H: u32>(team: &mut Team<1>, b: u32, i: u32, tap: bool, last: bool) {
+        let t = team.t;
+        let post = i % 2 == 1;
+        // A sender can enter the next pre-norm while tile zero still reads
+        // post-norm sums. The O input staging is free in both post-norms.
+        let base = if post { ROW } else { SUMS };
+        let sums = base + super::super::super::prefill_tail::suffix_sum_offset(t);
+        if t < 26 {
+            if H == 0 {
+                access::<1>(t, W, META + 0x10000 + i * HIDDEN + t * 1024, 1024, false);
+            }
+            if H == 4 {
+                for r in 0..b {
+                    let x = if post {
+                        let y = SAVED + r * 2048;
+                        scale(y, 256, data(S, 8)[if i % 4 == 1 { 4 } else { 7 }]);
+                        y
+                    } else {
+                        R + r * 1024
+                    };
+                    data(sums, b)[r as usize] = ops::sum_sq_slice(data(x, 256));
+                }
+            }
+            local_gate::<1>().wait();
+            if H == 0 && t != 0 {
+                send(t, sums, 0, sums, 64);
+            }
+        }
+        team.publish(base, 26 * 64);
+        if t < 26 {
+            if H == 4 {
+                inverse_rows(base, b, post);
+                for r in 0..b {
+                    let inv = data(base + 32, b)[r as usize];
+                    let x = R + r * 1024;
+                    let y = SAVED + r * 2048;
+                    if post {
+                        ops::apply_post_norm_residual_slice(
+                            data(x, 256),
+                            data(y, 256),
+                            data(W, 256),
+                            inv,
+                        );
+                    } else {
+                        unsafe {
+                            crate::user::ondevice_ops::rvv::norm_sfploadi_bf16(x, W, y, inv);
+                        }
+                    }
+                }
+            }
+            local_gate::<1>().wait();
+            if H == 0 {
+                if !post {
+                    send_rows(t, b, SAVED, 2048, 0, X + t * 1024, PITCH, 1024);
+                } else {
+                    if tap {
+                        for r in 0..b {
+                            access::<1>(
+                                t,
+                                R + r * 1024,
+                                TRACE + (i / 48 * 512 + r) * HIDDEN + t * 1024,
+                                1024,
+                                true,
+                            );
+                        }
+                    }
+                    if last {
+                        access::<1>(t, R + (b - 1) * 1024, INPUT + t * 1024, 1024, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // Each 10x4 mesh evaluates one of Decode's three contiguous shards.
+    // Fetch the union once per layer. At the optional 1024 cutoff the
+    // portion beyond token 320 reuses O scratch until the merge.
+    #[inline(never)]
+    fn short_attend<const H: u32>(team: &mut Team<1>, pos: u32, l: u32, b: u32) {
+        use super::super::super::prefill_tail::{
+            SHORT_RAW, short_clip, short_head, short_history, short_owner, short_page, short_tile,
+            short_transfer,
+        };
+        const Q: u32 = 0x21000;
+        const G: u32 = 0x22000;
+        const OUT: u32 = 0x23000;
+        const HISTORY: u32 = 0x28000;
+        const SPLIT: u32 = 320;
+        const _: () = {
+            assert!(OUT + 3 * 8 * 576 <= 0x26600 && 0x27000 <= HISTORY);
+            assert!(ROW + 65536 == SHORT_RAW);
+            assert!(HISTORY + SPLIT * 2048 <= SAVED);
+            assert!(ROW + 64 * 2048 <= 0x180000);
+        };
+        let t = team.t;
+        let id = t % 12 / 4;
+        let rank = t / 12 * 4 + t % 4;
+        let rot = l % 4 != 3;
+        if t < 17 {
+            if H == 4 {
+                let s = data(S, 8);
+                for r in 0..b {
+                    let y = SAVED + r * 2048;
+                    if t == 8 {
+                        scale(y, 256, s[1]);
+                        scale(y + 1024, 256, s[2]);
+                        for k in [y, y + 512] {
+                            rotate_head(k, rot, false, ROTARY + r * 512);
+                        }
+                    } else {
+                        scale(y, 512, s[if t < 8 { 0 } else { 3 }]);
+                    }
+                }
+            }
+            local_gate::<1>().wait();
+            if H == 0 {
+                if t == 8 {
+                    for r in 0..b {
+                        let (bank, addr) = att::address(l, pos + r);
+                        stream_io(t, bank, addr, SAVED + r * 2048, 2048, true);
+                    }
+                } else {
+                    let dst = if t < 8 { Q } else { G };
+                    let head = if t < 8 { t } else { t - 9 };
+                    for s in 0..if t < 8 { 3 } else { 1 } {
+                        for j in 0..4 {
+                            unsafe {
+                                tt::transfers_on(t, One, |q| {
+                                    for r in 0..b {
+                                        let worker = short_owner(head * 4 + j, r);
+                                        let peer = Peer::new(
+                                            short_tile(s, worker),
+                                            loc(dst + r * 512, 512),
+                                        )
+                                        .unwrap();
+                                        let src = SAVED + r * 2048 + j * 512;
+                                        let _ = q.write(One, loc(src, 512), peer).unwrap();
+                                    }
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        team.sync();
+        let common = short_history(pos, b, id);
+        let start = common.start;
+        let middle = start + SPLIT;
+        if H == 0 && rank == 0 {
+            unsafe {
+                tt::transfers_on(t, One, |q| {
+                    for (first, last, dst) in [
+                        (start, middle.min(common.end), HISTORY),
+                        (middle, common.end, ROW),
+                    ] {
+                        let mut i = first;
+                        while i < last {
+                            let n = (32 - i % 32).min(last - i);
+                            let (bank, addr) = att::address(l, i);
+                            let buf = loc(dst + (i - first) * 2048, n * 2048);
+                            let e = q
+                                .read(One, Dram::new(bank, addr, n * 2048).unwrap(), buf)
+                                .unwrap();
+                            q.wait(e).unwrap();
+                            // Bank and page boundaries can differ. Send
+                            // this range to one or two workers and drain
+                            // every transfer before reusing this NIU.
+                            let mut j = 0;
+                            while j < n {
+                                let (worker, off, count) = short_transfer(i - start + j, n - j);
+                                let src = loc(dst + (i - first + j) * 2048, count * 2048);
+                                let peer = Peer::new(
+                                    short_tile(id, worker),
+                                    loc(SHORT_RAW + off * 2048, count * 2048),
+                                )
+                                .unwrap();
+                                let e = q.write(One, src, peer).unwrap();
+                                q.wait(e).unwrap();
+                                j += count;
+                            }
+                            i += n;
+                        }
+                    }
+                })
+            }
+        }
+        if H == 4 {
+            for r in 0..b {
+                if short_head(rank, r).is_some() {
+                    rotate_head(Q + r * 512, rot, true, ROTARY + r * 512);
+                }
+            }
+        }
+        team.sync();
+        // The streaming BRISC owns NoC 0. Keep the proven NoC 1 reads
+        // and mesh leaders. Give one TRISC2 each immutable page and
+        // return the finished transposes to its original mesh leader.
+        let rows = common.end - start;
+        let pages = rows.div_ceil(32);
+        if rank > 0 && rank <= pages {
+            let page = short_page(rank - 1);
+            if H == 4 {
+                let n = (rows - (rank - 1) * 32).min(32);
+                att::fp32_page::transpose(SHORT_RAW, page, n);
+            }
+            local_gate::<1>().wait();
+            if H == 0 {
+                send(t, page, short_tile(id, 0), page, 65536);
+            }
+        }
+        team.sync();
+        if H == 0 && rank == 0 {
+            unsafe {
+                tt::transfers_on(t, One, |q| {
+                    for j in 0..pages {
+                        let buf = loc(short_page(j), 65536);
+                        q.multicast(
+                            One,
+                            buf,
+                            Mesh::new(t, 10, 4).unwrap(),
+                            buf,
+                            false,
+                            tt::Axis::Y,
+                        )
+                        .unwrap();
+                    }
+                })
+            }
+        }
+        team.sync();
+        let mut states = [const { None }; 8];
+        if H == 4 {
+            for r in 0..b {
+                let Some(head) = short_head(rank, r) else {
+                    continue;
+                };
+                let visible = short_history(pos + r, 1, id);
+                let out = OUT + r * 576;
+                let mut state = att::Online::new(data(out, 128));
+                for j in 0..pages {
+                    let (lo, hi) = short_clip(visible.start, visible.end, start + j * 32);
+                    if lo < hi {
+                        att::fp32_page::push(
+                            &mut state,
+                            Q + r * 512,
+                            short_page(j),
+                            head / 16,
+                            lo,
+                            hi,
+                        );
+                    }
+                }
+                if id != 0 {
+                    data(out + 512, 2).copy_from_slice(&[state.m, state.l]);
+                } else {
+                    states[r as usize] = Some(state);
+                }
+            }
+        }
+        local_gate::<1>().wait();
+        if H == 0 && id != 0 {
+            send(t, OUT, short_tile(0, rank), OUT + id * 8 * 576, b * 576);
+        }
+        team.sync();
+        if id == 0 {
+            if H == 4 {
+                for r in 0..b {
+                    let out = OUT + r * 576;
+                    let Some(mut state) = states[r as usize].take() else {
+                        continue;
+                    };
+                    for s in 1..3 {
+                        let v = out + s * 8 * 576;
+                        state.merge(data(v, 128), data(v + 512, 2));
+                    }
+                    state.finish(data(G + r * 512, 128));
+                    encode(out, 128);
+                }
+            }
+            local_gate::<1>().wait();
+            if H == 0 {
+                unsafe {
+                    tt::transfers_on(t, One, |q| {
+                        for r in 0..b {
+                            let Some(head) = short_head(rank, r) else {
+                                continue;
+                            };
+                            let dst = ROW + r * 16384 + head * 512;
+                            let peer = Peer::new(0, loc(dst, 512)).unwrap();
+                            let _ = q.write(One, loc(OUT + r * 576, 512), peer).unwrap();
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    // Group the eight Q broadcasts and use each token's original, causally
+    // rebased packed panel in decode(). Distributed row roots parallelize
+    // the subsequent seven-stage tree without changing the FP32 add order.
+    mod packed {
+        use super::super::super::super::{
+            fpu_attn as f,
+            prefill_tail::{
+                packed_active, packed_end, packed_fresh, packed_parallel, packed_root,
+                packed_route, packed_worker, strip_channels, strip_spans,
+            },
+        };
+        use super::*;
+        // Leave room for the 16-byte edge offset at 0x54000.
+        const QUERIES: u32 = 0x59000;
+        // Share FP32 K/V with the same multicast as BF16 Q, so each
+        // worker can append its own independent 64-byte aligned strip.
+        const QUERY_PITCH: u32 = 8192 + 2048;
+        const GATES: u32 = QUERIES + 8 * QUERY_PITCH;
+        const PANEL: u32 = GATES + 8 * 8192;
+        const STATES: u32 = PANEL + BLOCK;
+        // The 16 stats records are 192 bytes. Include 64 bytes of
+        // unused STATE scratch to make copy_f32's 128-byte stride exact.
+        const STRIDE: u32 = 8192 + 256;
+        const PLANE: u32 = 8 * STRIDE;
+        const _: () = {
+            assert!(f::END <= QUERIES && STATES + 3 * PLANE <= SAVED);
+            assert!(core::mem::size_of::<f::Row>() * 16 == 192);
+            assert!(STRIDE % 128 == 0 && f::STATE + 256 <= f::CTRL);
+        };
+
+        #[inline(never)]
+        fn inputs<const H: u32>(team: &mut Team<1>, pos: u32, l: u32, b: u32) {
+            let t = team.t;
+            if t < 17 {
+                if H == 4 {
+                    let s = data(S, 8);
+                    for r in 0..b {
+                        let y = SAVED + r * 2048;
+                        if t == 8 {
+                            scale(y, 256, s[1]);
+                            scale(y + 1024, 256, s[2]);
+                        } else {
+                            scale(y, 512, s[if t < 8 { 0 } else { 3 }]);
+                        }
+                        if t <= 8 {
+                            for h in 0..if t == 8 { 2 } else { 4 } {
+                                rotate_head(y + h * 512, l % 4 != 3, t < 8, ROTARY + r * 512);
+                                if t < 8 {
+                                    for c in 0..8 {
+                                        let dst = f::LEFT + r * 1024 + (c * 4 + h) * 32;
+                                        let q = data(y + h * 512 + c * 64, 16);
+                                        unsafe {
+                                            ops::pack_bf16(
+                                                q,
+                                                core::slice::from_raw_parts_mut(
+                                                    dst as *mut u16,
+                                                    16,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let tmp = data(f::LEFT, 512);
+                            tmp.fill(1.);
+                            ops::gate_output(tmp, data(y, 512), 1.);
+                            data(y, 512).copy_from_slice(tmp);
+                        }
+                    }
+                }
+                local_gate::<1>().wait();
+                if H == 0 {
+                    for r in 0..b {
+                        let y = SAVED + r * 2048;
+                        if t < 8 {
+                            unsafe {
+                                tt::transfers_on(t, One, |q| {
+                                    let dst =
+                                        QUERIES + r * QUERY_PITCH + t / 4 * 4096 + t % 4 * 128;
+                                    for c in 0..8 {
+                                        let buf = f::LEFT + r * 1024 + c * 128;
+                                        let peer = Peer::new(0, loc(dst + c * 512, 128)).unwrap();
+                                        let _ = q.write(One, loc(buf, 128), peer).unwrap();
+                                    }
+                                })
+                            }
+                        } else if t == 8 {
+                            send(t, y, 0, QUERIES + r * QUERY_PITCH + 8192, 2048);
+                        } else {
+                            let root = packed_root(packed_active(l, pos + r), r);
+                            let peer = (t - 9) / 4 * 60 + root;
+                            send(t, y, peer, GATES + r * 8192 + (t - 9) % 4 * 2048, 2048);
+                        }
+                    }
+                }
+            }
+            team.publish(QUERIES, b * QUERY_PITCH);
+        }
+
+        // Snapshot each newest panel, and its oldest SWA alias, before
+        // appending the next row. Mutable edges never share snapshots.
+        #[inline(never)]
+        fn append<const H: u32, C: Cache>(
+            t: u32,
+            pos: u32,
+            l: u32,
+            r: u32,
+            parallel: bool,
+            commit: bool,
+        ) {
+            let group = t / 60;
+            let rank = t % 60;
+            if rank >= 10 {
+                return;
+            }
+            let block = pos / 64;
+            let bank = packed_bank(l, group, block);
+            let addr = kv_address(C::MILLION, l, block);
+            let bytes = kv_bytes(C::MILLION, l);
+            let fresh = packed_fresh(l, pos);
+            let move_strip = |write| {
+                for (buf, offset, n) in strip_spans(rank, bytes) {
+                    if n != 0 {
+                        transfer(t, PANEL + buf, 121 + bank, addr + offset, n, write, One);
+                    }
+                }
+            };
+            if H == 0 && !fresh && (r == 0 || pos % 64 == 0) {
+                move_strip(false);
+            }
+            local_gate::<1>().wait();
+            if H == 4 {
+                let (channel, width) = strip_channels(rank);
+                let src = QUERIES + r * QUERY_PITCH + 8192 + group * 512 + channel * 4;
+                let dst =
+                    unsafe { core::slice::from_raw_parts_mut(PANEL as *mut u8, bytes as usize) };
+                if fresh {
+                    for (buf, _, n) in strip_spans(rank, bytes) {
+                        dst[buf as usize..][..n as usize].fill(0);
+                    }
+                }
+                let row = (pos % 64) as usize;
+                if rank < 8 {
+                    C::append(l, dst, row, data(src, width), &[]);
+                } else {
+                    C::append(l, dst, row, &[], data(src + 512, width));
+                }
+            }
+            local_gate::<1>().wait();
+            if H == 0 {
+                if parallel {
+                    for (buf, off, n) in strip_spans(rank, bytes) {
+                        if n == 0 {
+                            continue;
+                        }
+                        let peer = group * 60 + 52 + r;
+                        send(t, PANEL + buf, peer, f::KV + off, n);
+                        if l % 4 != 3 && pos >= 2048 && pos % 64 != 63 {
+                            send(t, PANEL + buf, peer - 8, f::KV + off, n);
+                        }
+                    }
+                }
+                if commit {
+                    move_strip(true);
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn row<const H: u32, C: Cache>(
+            t: u32,
+            pos: u32,
+            l: u32,
+            r: u32,
+            parallel: bool,
+            cached: &mut u32,
+        ) {
+            let group = t / 60;
+            let phys = t % 60;
+            let rank = if parallel {
+                let Some(rank) = packed_worker(l, pos, r, phys) else {
+                    return;
+                };
+                rank
+            } else {
+                phys
+            };
+            if H == 0 {
+                for i in 0..4 {
+                    unsafe {
+                        ((f::CTRL + i * 64) as *mut u32).write_volatile(0);
+                    }
+                }
+            }
+            if H == 4 {
+                unsafe {
+                    for c in 0..8 {
+                        crate::tt_bare::trisc2::rvv::copy_f32(
+                            QUERIES + r * QUERY_PITCH + group * 4096 + c * 512,
+                            data(f::LEFT + c * 2048, 128),
+                            512,
+                        );
+                    }
+                }
+            }
+            local_gate::<1>().wait();
+            let (lo, hi) = if C::MILLION {
+                decode_range_1m(l, pos, rank)
+            } else {
+                decode_range(l, pos, rank)
+            };
+            if H != 1 && lo < hi {
+                if H == 0 && parallel && *cached != lo {
+                    let newest = pos / 64;
+                    if lo != newest && (l % 4 == 3 || lo + 32 != newest) {
+                        let bank = packed_bank(l, group, lo);
+                        let addr = kv_address(C::MILLION, l, lo);
+                        let bytes = kv_bytes(C::MILLION, l);
+                        transfer(t, f::KV, 121 + bank, addr, bytes, false, One);
+                    }
+                }
+                *cached = lo;
+                let job = f::Job {
+                    layer: l,
+                    start: pos,
+                    tokens: 1,
+                    first: lo * 64,
+                    blocks: hi - lo,
+                    bank: 0,
+                    address: parallel as u32,
+                    leader: 0,
+                    rows: 1,
+                    cols: 1,
+                    partial: 1,
+                    shards: 1,
+                };
+                unsafe {
+                    f::decode::<H, false, C>(t, job, group, ATTENTION_PHASES);
+                }
+            }
+            let base = STATES + r * STRIDE;
+            // Remote outputs use a temporary plane. The canonical slot
+            // on this tile may already hold a different worker's output.
+            let dst = base + if rank == phys { 0 } else { PLANE };
+            if H == 4 && lo < hi {
+                unsafe {
+                    crate::tt_bare::trisc2::rvv::copy_f32(f::OUT, data(dst, 2048), 8192);
+                    crate::tt_bare::trisc2::rvv::copy_f32(f::STATE, data(dst + 8192, 64), 256);
+                }
+            }
+            local_gate::<1>().wait();
+            if H == 0 && rank != phys {
+                send(t, dst, group * 60 + rank, base, STRIDE);
+            }
+        }
+
+        fn stats(a: u32) -> &'static mut [f::Row] {
+            unsafe { core::slice::from_raw_parts_mut((a + 8192) as *mut f::Row, 16) }
+        }
+
+        // The receiver can own either operand. Keep the FMA on the left
+        // vector and the standalone multiply on the right one in both cases.
+        #[inline(never)]
+        fn reduce(base: u32, peer: u32, reverse: bool) {
+            let (a, b) = if reverse { (peer, base) } else { (base, peer) };
+            if stats(b).iter().any(|s| s.sum.to_bits() == 0) {
+                f::merge(stats(a), data(a, 2048), stats(b), data(b, 2048));
+                if reverse {
+                    unsafe {
+                        crate::tt_bare::trisc2::rvv::copy_f32(a, data(base, STRIDE / 4), STRIDE);
+                    }
+                }
+                return;
+            }
+            unsafe {
+                f::merge_stats(a + 8192, b + 8192, base + 8192);
+                let factors = data(f::STATE, 32);
+                for h in 0..16u32 {
+                    let alpha = factors[h as usize];
+                    let beta = factors[h as usize + 16];
+                    let dst = data(base + h * 512, 128);
+                    let src = data(peer + h * 512, 128);
+                    if reverse {
+                        crate::user::ondevice_ops::rvv::update_128(dst, src, beta, alpha);
+                    } else {
+                        crate::tt_bare::trisc2::rvv::combine(dst, src, alpha, beta);
+                    }
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn merge<const H: u32>(team: &mut Team<1>, pos: u32, l: u32, b: u32) {
+            let t = team.t;
+            let group = t / 60;
+            let rank = t % 60;
+            for (stage, step) in MERGE_STEPS.into_iter().enumerate() {
+                // Ping pong the incoming planes while a slower receiver
+                // still reads the previous stage's data.
+                let incoming = (stage as u32 % 2 + 1) * PLANE;
+                if H == 0 {
+                    for r in 0..b {
+                        let n = packed_active(l, pos + r);
+                        if let Some((src, dst)) = packed_route(rank, n, r, step) {
+                            if rank == src {
+                                let base = STATES + r * STRIDE;
+                                send(t, base, group * 60 + dst, base + incoming, STRIDE);
+                            }
+                        }
+                    }
+                }
+                team.sync();
+                if H == 4 {
+                    for r in 0..b {
+                        let n = packed_active(l, pos + r);
+                        if let Some((src, dst)) = packed_route(rank, n, r, step) {
+                            if rank == dst {
+                                let base = STATES + r * STRIDE;
+                                let peer = base + incoming;
+                                reduce(base, peer, src < dst);
+                            }
+                        }
+                    }
+                }
+                local_gate::<1>().wait();
+            }
+            if H == 4 {
+                for r in 0..b {
+                    let n = packed_active(l, pos + r);
+                    if rank != packed_root(n, r) {
+                        continue;
+                    }
+                    let buf = STATES + r * STRIDE;
+                    for (h, s) in stats(buf).iter().enumerate() {
+                        assert!(s.sum.to_bits() != 0);
+                        let offset = h as u32 * 512;
+                        unsafe {
+                            crate::user::ondevice_ops::rvv::scale_gate_128(
+                                ops::div(1., s.sum),
+                                buf + offset,
+                                GATES + r * 8192 + offset,
+                            );
+                        }
+                    }
+                    encode(buf, 2048);
+                }
+            }
+            local_gate::<1>().wait();
+            if H == 0 {
+                for r in 0..b {
+                    if rank == packed_root(packed_active(l, pos + r), r) {
+                        send(
+                            t,
+                            STATES + r * STRIDE,
+                            0,
+                            ROW + r * 16384 + group * 8192,
+                            8192,
+                        );
+                    }
+                }
+            }
+        }
+
+        pub(super) fn attend<const H: u32, C: Cache>(team: &mut Team<1>, pos: u32, l: u32, b: u32) {
+            inputs::<H>(team, pos, l, b);
+            let mut begin = 0;
+            while begin < b {
+                let start = pos + begin;
+                let parallel = packed_parallel(l, start);
+                // A panel boundary may introduce another SWA alias.
+                // Drain all old readers before continuing on the next one.
+                let end = packed_end(start, begin, b, parallel);
+                for r in begin..end {
+                    append::<H, C>(team.t, pos + r, l, r, parallel, r + 1 == end);
+                }
+                team.sync();
+                let mut cached = u32::MAX;
+                for r in begin..end {
+                    row::<H, C>(team.t, pos + r, l, r, parallel, &mut cached);
+                }
+                team.sync();
+                begin = end;
+            }
+            merge::<H>(team, pos, l, b);
+        }
+    }
+
+    #[inline(never)]
+    fn mlp<const H: u32>(t: u32, b: u32) {
+        if H == 4 {
+            let s = data(S, 8);
+            for r in 0..b {
+                let y = SAVED + r * 2048;
+                scale(y, 192, s[5]);
+                scale(y + 768, 192, s[6]);
+                ops::swiglu(data(y, 192), data(y + 768, 192));
+                encode(y, 192);
+            }
+        }
+        local_gate::<1>().wait();
+        if H == 0 {
+            for j in 0..3 {
+                send_rows(
+                    t,
+                    b,
+                    SAVED + j * 256,
+                    2048,
+                    0,
+                    X + (t + j * 104) * 256,
+                    PITCH,
+                    256,
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn publish(t: u32, b: u32, p: u32, k: u32) {
+        if t != 0 {
+            return;
+        }
+        unsafe {
+            tt::transfers_on(0, One, |q| {
+                for r in 0..b {
+                    let dst = X + r * PITCH;
+                    let src = if p == 1 { ROW + r * 16384 } else { dst };
+                    q.multicast(
+                        One,
+                        loc(src, k * 4),
+                        Mesh::ALL,
+                        loc(dst, k * 4),
+                        p == 1,
+                        tt::Axis::X,
+                    )
+                    .unwrap();
+                }
+            })
+        }
+    }
+
+    fn process<const H: u32, const PACKED: bool, C: Cache>(t: u32, a: u32) -> u32 {
+        let b = (a >> 20 & 7) + 1;
+        let pos = a & 0xfffff;
+        let mut team = Team::<1> { t, h: H, epoch: 0 };
+        let mut total = 0;
+        let mut attention_time = 0;
+        let mut serial = 0;
+        // Establish both packer and unpacker state before the first
+        // compressed projection. Do not rely on a prior matrix launch.
+        if H == 2 {
+            unsafe {
+                crate::tt_bare::tensix::cfg(24, 65535);
+                crate::tt_bare::tensix::cfg(86, 0x100010);
+                crate::tt_bare::tensix::cfg(220, 0);
+            }
+            crate::tt_bare::fence();
+        }
+        join();
+        if H == 0 {
+            access::<1>(t, DIVISORS, META + 64, 256, false);
+            if t < b {
+                access::<1>(t, ROW, INPUT + t * HIDDEN, HIDDEN, false);
+            }
+        }
+        local_gate::<1>().wait();
+        if H == 4 {
+            if t < b {
+                ops::norm(data(ROW, 6656), &[], Norm::Scaleless);
+            }
+            // RoPE depends on absolute position only. Keep all eight angle
+            // tables above R while Decode reuses the X scratch every layer.
+            for r in 0..b {
+                angles(pos + r, DIVISORS);
+                unsafe {
+                    crate::tt_bare::trisc2::rvv::copy_f32(0x20400, data(ROTARY + r * 512, 128), 512);
+                }
+            }
+        }
+        local_gate::<1>().wait();
+        if H == 0 && t < b {
+            for j in 0..26 {
+                send(t, ROW + j * 1024, j, R + t * 1024, 1024);
+            }
+        }
+        team.sync();
+        for l in 0..52 {
+            let mut start = clock();
+            if H == 0 {
+                access::<1>(t, S, META + 512 + l * 64, 64, false);
+            }
+            local_gate::<1>().wait();
+            for p in 0..4 {
+                let (rows, k) = shape(p << 26);
+                if p % 2 == 0 {
+                    norms::<H>(&mut team, b, l * 4 + p, false, false);
+                }
+                team.sync();
+                if H == 2 {
+                    total += clock().wrapping_sub(start);
+                }
+                start = clock();
+                if H == 0 {
+                    publish(t, b, p, k);
+                }
+                team.sync();
+                if H == 3 {
+                    total += clock().wrapping_sub(start);
+                }
+                start = clock();
+                project::<H>(t, b, p, k / 512, rows / 512, &mut serial);
+                team.sync();
+                if H == 0 {
+                    total += clock().wrapping_sub(start);
+                }
+                start = clock();
+                if H == 4
+                    && t < match p {
+                        0 => 17,
+                        2 => 104,
+                        _ => 26,
+                    }
+                {
+                    fold(t, b, p, k / 512, rows / 512);
+                }
+                if p == 0 {
+                    if H == 2 {
+                        total += clock().wrapping_sub(start);
+                    }
+                    start = clock();
+                    if PACKED {
+                        packed::attend::<H, C>(&mut team, pos, l, b);
+                    } else {
+                        short_attend::<H>(&mut team, pos, l, b);
+                    }
+                    if H == 0 {
+                        attention_time += clock().wrapping_sub(start);
+                    }
+                    start = clock();
+                } else if p == 2 {
+                    if t < 104 {
+                        mlp::<H>(t, b);
+                    }
+                } else {
+                    let tap = p == 3 && a >> 28 & 1 != 0 && matches!(l, 1 | 13 | 25 | 37 | 49);
+                    let last = p == 3 && l == 51 && a >> 27 & 1 != 0;
+                    norms::<H>(&mut team, b, l * 4 + p, tap, last);
+                }
+            }
+            if H == 2 {
+                total += clock().wrapping_sub(start);
+            }
+        }
+        team.sync();
+        if H == 0 {
+            for i in 0..9 {
+                unsafe {
+                    ((0x1c000 + i * 64) as *mut u32).write_volatile(0);
+                }
+            }
+            counter(0x1b580).swap(total);
+        }
+        join();
+        if H == 0 { attention_time } else { total }
+    }
+
+    pub fn run<const H: u32, const PACKED: bool, C: Cache>(t: u32, a: u32) -> u32 {
+        if H == 0 {
+            counter(0x1b500).swap(0);
+            counter(0x1b540).swap(0);
+            join();
+            stream::<PACKED>(t, 52, false);
+            join();
+            counter(0x1b580).load()
+        } else if H == 1 {
+            process::<0, PACKED, C>(t, a)
+        } else {
+            process::<H, PACKED, C>(t, a)
+        }
+    }
+}

@@ -1,0 +1,46 @@
+// Stage 16 rows of 512 channels. Record RNE in four-vector groups,
+// then reuse the replay buffer for 16 pairs of SETADC and PACR.
+#[inline(never)]
+pub fn tile_x(dst: u32, pitch: u32) {
+    for (i,v) in [(12,64 << 16),(18,1),(68,0),(40,0),(13,64),(70,0x59)] {
+        cfg(i,v);
+    }
+    for f in 0..32 {
+        unsafe { ((0xffe00000u32 + 4*f) as *mut u32).write_volatile(dst/16 - 1 + f*pitch*2); }
+    }
+    fence();
+    for word in [0xb2010000,0x3700000f,0x8a00300a,0x71227fff,0x04000183] { op(word); }
+    for a in (0..8).step_by(2) {
+        op(0x7003e000 + a);
+        op(0x7a00f045);
+        op(0x7afe1445);
+        op(0x79000204);
+        op(0x79000404);
+        op(0x7204e000 + a);
+    }
+    for i in 1..64 {
+        op(0xb2010000 + i*8);
+        op(0x04000180);
+    }
+    op(0xb2010000);
+    op(0xa28e0800);
+    drain();
+    // Z selects the face with a 64-byte stride. Y selects the token.
+    for f in 0..32 {
+        wr(f,69);
+        op(0x5e803c00);
+        op(0x5480000f);
+        op(0x50880000 + f);
+        if f == 0 {
+            op(0x04000203);
+            for r in 0..16 {
+                op(0x50840000 + r*32);
+                op(0x41000100 + u32::from(r == 15));
+            }
+        } else {
+            op(0x04000200);
+        }
+    }
+    drain();
+    cfg(13,16384);
+}

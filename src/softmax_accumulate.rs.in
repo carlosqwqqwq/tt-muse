@@ -1,0 +1,14 @@
+pub fn copy_stats(rows: u32, bank: u32, acc: bool) {
+        // OUT is unused until finish_flash. A 48x64 FP32 tile fits in
+        // 12 KiB. Overwrite on the first panel, then accumulate like PV.
+        use super::super::fpu_attn::OUT;
+        direct_cfg(13, 16384);
+        direct_cfg(69, OUT / 16 - 1);
+        direct_cfg(71, (acc as u32) << 19);
+        fence();
+        issue!(0x5e803c00);
+        pipe_rows(rows, bank, 0);
+        drain();
+        direct_cfg(71, 0);
+        fence();
+    }

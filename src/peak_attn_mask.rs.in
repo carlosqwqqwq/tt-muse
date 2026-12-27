@@ -1,0 +1,35 @@
+    // Each strip contains four contiguous 8x16 faces. Fill the fully
+    // masked faces together, then touch only the partial diagonal face.
+    // TRISC2 owns Dst after QK/exp drains. Its RV32IM ABI reserves the
+    // vector bank for explicit RVV sequences. The whole-face loop writes
+    // only 512-byte multiples, clobbering v8..v15, vl and vtype.
+    #[inline(never)]
+    pub fn mask_dst(rows: u32, within: u32, oldest: bool, bits: u32) {
+        for strip in 0..rows / 8 {
+            let base = 0xffbd8000u32 + strip * 2048;
+            let edge = (within / 16 + strip / 2) % 4;
+            let (lo, hi) = if oldest { (0, edge) } else { (edge + 1, 4) };
+            if lo < hi {
+                unsafe {
+                    core::arch::asm!(
+                        ".option push", ".option arch,+zve32x",
+                        "vsetvli {tmp},zero,e32,m8,ta,ma", "vmv.v.x v8,{bits}",
+                        "2:", ".rept 4", "vse32.v v8,({p})", "addi {p},{p},128", ".endr",
+                        "bne {p},{end},2b", ".option pop",
+                        bits=in(reg)bits, p=inout(reg)base + lo * 512=>_,
+                        end=in(reg)base + hi * 512, tmp=out(reg)_,
+                    );
+                }
+            }
+            for row in 0..8 {
+                let next = strip % 2 * 8 + row + 1;
+                let (start, n) = if oldest { (0, next) } else { (next, 16 - next) };
+                unsafe {
+                    crate::tt_bare::trisc2::rvv::fill_face(
+                        base + edge * 512 + row * 64 + start * 4, bits, n,
+                    );
+                }
+            }
+        }
+        fence();
+    }

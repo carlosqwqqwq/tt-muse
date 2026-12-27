@@ -1,0 +1,31 @@
+            // FP32 format has at most 256 prefix rows plus 32 tree nodes.
+            // Keep the prefix contiguous and append only visible tree rows.
+            // The scratch follows the accumulator, below the next ring slot.
+            let scores = data(0xd0200, pos+n);
+            let mut used = 0;
+            let visible = |j: u32| {
+                if j < pos {return true;}
+                let col=j-pos;
+                let mask=unsafe {((tree + owner*16 + 4 + col/32*4) as *const u32).read_volatile()};
+                mask & (1 << (col%32)) != 0
+            };
+            let base = kv + h/16*512;
+            for j in 0..pos+n {
+                if visible(j) {
+                    scores[used]=ops::dot(q,data(base+j*2048,128));
+                    used+=1;
+                }
+            }
+            let c=[0.088388346,core::f32::consts::LOG2_E,ops::HI,ops::LO,-80.];
+            let (_,sum)=unsafe { crate::user::ondevice_ops::rvv::softmax_weights(
+                &mut scores[..used], &c, ops::POLY.as_ptr(), f32::NEG_INFINITY)
+            };
+            q.fill(0.);
+            let mut i=0;
+            for j in 0..pos+n {
+                if visible(j) {
+                    unsafe {crate::user::ondevice_ops::rvv::update_128(q,data(base+j*2048+1024,128),1.,scores[i]);}
+                    i+=1;
+                }
+            }
+            ops::gate_output(q,data(Y+18432+h*512,128),sum);

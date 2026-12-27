@@ -1,0 +1,160 @@
+// Packed Decode suffixes only. All sixteen heads have the same [lo,hi)
+// at a causal or SWA edge. Preserve softmax_weights' ordered denominator,
+// seven FMAs and split-ln2 reduction while writing BF16 faces directly.
+#[inline(never)]
+unsafe fn edge_softmax(j: Job, base: u32) {
+    let valid = j.visible(0, base);
+    let lo = valid.start as u32;
+    let n = valid.len() as u32;
+    assert!(j.tokens == 1 && n > 0 && lo + n <= 64);
+    for r in 0..16u32 {
+        let state = unsafe { &mut *(STATE as *mut Row).add(r as usize) };
+        let src = SCORES + 16 + 4 * Tile::output_index(r, 0) as u32;
+        let (m, s) = unsafe { edge_row(src, P + r * 32, lo, n, state.max) };
+        state.alpha = op::attention_exp::<true>(op::sub(state.max, m));
+        state.sum = op::madd(state.sum, state.alpha, s);
+        state.max = m;
+    }
+}
+
+/// # Safety
+/// TRISC2 only. src and dst identify the first FP32 score and BF16
+/// probability in one head. Face strides are 512 and 2048 bytes.
+/// The caller supplies a nonempty range within the four 16-value faces.
+#[inline(never)]
+unsafe fn edge_row(src: u32, dst: u32, lo: u32, n: u32, old: f32) -> (f32, f32) {
+    let c = [SCALE, core::f32::consts::LOG2_E, op::HI, op::LO, -80.];
+    let mut max = old.to_bits();
+    let sum;
+    let skip = lo % 16;
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "flw ft0,0({c})", "flw ft1,4({c})", "flw ft2,8({c})", "flw ft3,12({c})", "flw ft4,16({c})",
+            "flw fa0,0({p})", "flw fa1,4({p})", "flw fa2,8({p})", "flw fa3,12({p})",
+            "flw fa4,16({p})", "flw fa5,20({p})", "flw fa6,24({p})", "flw fa7,28({p})",
+            // Zero masked entries once, then operate on the valid lanes only.
+            "vsetivli zero,16,e16,m2,ta,ma", "vmv.v.i v4,0", "mv {d},{dst}",
+            ".rept 4", "vse16.v v4,({d})", "add {d},{d},{stride}", ".endr",
+            "vsetivli zero,1,e32,m4,ta,ma", "vmv.s.x v0,{max}",
+            "mv {x},{first}", "mv {count},{n}", "mv {vl},{cap}", "mv {inc},{dx}",
+            "2:", "min {vl},{vl},{count}", "vsetvli zero,{vl},e32,m4,ta,ma",
+            "vle32.v v4,({x})", "vfmul.vf v4,v4,ft0", "vfredmax.vs v0,v4,v0",
+            "sub {count},{count},{vl}", "add {x},{x},{inc}", "li {inc},512", "li {vl},16", "bnez {count},2b",
+            "vmv.x.s {max},v0", "fmv.w.x ft5,{max}", "vmv.s.x v0,zero",
+            "mv {x},{first}", "mv {count},{n}", "mv {vl},{cap}", "mv {inc},{dx}",
+            "mv {d},{out}", "mv {out_inc},{dd}", "li {power},127",
+            "3:", "min {vl},{vl},{count}", "vsetvli zero,{vl},e32,m4,ta,ma",
+            "vle32.v v4,({x})", "vfmul.vf v4,v4,ft0", "vfsub.vf v4,v4,ft5", "vfmax.vf v12,v4,ft4",
+            "vfmul.vf v8,v12,ft1", "vfcvt.x.f.v v8,v8", "vfcvt.f.x.v v4,v8",
+            "vfnmsac.vf v12,ft2,v4", "vfnmsac.vf v12,ft3,v4",
+            "vadd.vx v8,v8,{power}", "vsll.vi v8,v8,23",
+            "vfmv.v.f v16,fa0",
+            ".irp coeff,fa1,fa2,fa3,fa4,fa5,fa6,fa7",
+            "vfmv.v.f v20,\\coeff", "vfmadd.vv v16,v12,v20", ".endr",
+            "vfmul.vv v16,v16,v8", "vfredosum.vs v0,v16,v0",
+            "vsrl.vi v8,v16,16", "vand.vi v8,v8,1", "vadd.vx v16,v16,{bias}", "vadd.vv v16,v16,v8",
+            "vsetvli zero,{vl},e16,m2,ta,ma", "vnsrl.wi v12,v16,16", "vse16.v v12,({d})",
+            "sub {count},{count},{vl}", "add {x},{x},{inc}", "li {inc},512", "li {vl},16",
+            "add {d},{d},{out_inc}", "mv {out_inc},{stride}", "bnez {count},3b",
+            "vsetivli zero,1,e32,m4,ta,ma", "vmv.x.s {sum},v0", ".option pop",
+            c=in(reg)c.as_ptr(),p=in(reg)op::POLY.as_ptr(),
+            dst=in(reg)dst,stride=in(reg)2048,bias=in(reg)32767,
+            first=in(reg)src+lo/16*512+skip*4,out=in(reg)dst+lo/16*2048+skip*2,
+            n=in(reg)n,cap=in(reg)16-skip,dx=in(reg)512-4*skip,dd=in(reg)2048-2*skip,
+            x=out(reg)_,d=out(reg)_,inc=out(reg)_,out_inc=out(reg)_,count=out(reg)_,vl=out(reg)_,power=out(reg)_,
+            max=inout(reg)max,sum=lateout(reg)sum,options(nostack)
+        );
+    }
+    (f32::from_bits(max), f32::from_bits(sum))
+}
+
+/// Merge sixteen max/sum pairs from independent nonempty subtrees.
+/// # Safety
+/// TRISC2 only. a and b are disjoint arrays of sixteen Row records.
+/// dst is exactly one of a or b. The final PV matrix is no longer live.
+/// STATE and STATE+64 receive the two factors for the numerator updates.
+#[inline(never)]
+pub(crate) unsafe fn merge_stats(a: u32, b: u32, dst: u32) {
+    let c = [core::f32::consts::LOG2_E, 12582912., op::HI, op::LO, -104.];
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "flw ft0,0({c})", "flw ft1,4({c})", "flw ft2,8({c})", "flw ft3,12({c})", "flw ft4,16({c})",
+            "flw fa0,0({p})", "flw fa1,4({p})", "flw fa2,8({p})", "flw fa3,12({p})",
+            "flw fa4,16({p})", "flw fa5,20({p})", "flw fa6,24({p})", "flw fa7,28({p})",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v4,({left}),{stride}", "vlse32.v v8,({right}),{stride}",
+            "vmflt.vv v0,v4,v8", "vmerge.vvm v12,v4,v8,v0", "vsse32.v v12,({dst}),{stride}",
+            "vfsub.vv v24,v4,v12", "vfsub.vv v28,v8,v12",
+            // Match attention_exp for all nonpositive inputs, including
+            // underflow. An exact zero difference evaluates to exactly one.
+            ".irp factor,v24,v28",
+            "vmflt.vf v0,\\factor,ft4", "vfmax.vf v12,\\factor,ft4",
+            "vfmul.vf v8,v12,ft0", "vfadd.vf v8,v8,ft1", "vsub.vx v4,v8,{magic}",
+            "vfsub.vf v8,v8,ft1", "vfnmsac.vf v12,ft2,v8", "vfnmsac.vf v12,ft3,v8",
+            "vmax.vx v8,v4,{floor}", "vsub.vv v4,v4,v8",
+            "vadd.vx v4,v4,{bias}", "vadd.vx v8,v8,{bias}", "vsll.vi v4,v4,23", "vsll.vi v8,v8,23",
+            "vfmv.v.f v16,fa0",
+            ".irp coeff,fa1,fa2,fa3,fa4,fa5,fa6,fa7",
+            "vfmv.v.f v20,\\coeff", "vfmadd.vv v16,v12,v20", ".endr",
+            "vfmul.vv v16,v16,v4", "vfmul.vv v16,v16,v8", "vmerge.vim \\factor,v16,0,v0",
+            ".endr",
+            "vse32.v v24,({alpha})", "vse32.v v28,({beta})",
+            "vlse32.v v4,({x}),{stride}", "vlse32.v v8,({y}),{stride}",
+            "vfmul.vv v8,v8,v28", "vfmacc.vv v8,v4,v24", "vsse32.v v8,({sum}),{stride}",
+            ".option pop",
+            c=in(reg)c.as_ptr(),p=in(reg)op::POLY.as_ptr(),stride=in(reg)12,
+            left=in(reg)a,right=in(reg)b,dst=in(reg)dst,x=in(reg)a+4,y=in(reg)b+4,sum=in(reg)dst+4,
+            alpha=in(reg)STATE,beta=in(reg)STATE+64,magic=in(reg)c[1].to_bits(),
+            floor=in(reg)-126i32,bias=in(reg)127,options(nostack)
+        );
+    }
+}
+
+/// Update all 16 Decode rows after block_exp has drained. This is
+/// tt_bare::rvv::softmax_block's scalar recurrence in separate RVV lanes.
+/// Preserve the biased exponent, split-ln2 FMAs, polynomial and
+/// denominator update. The two Dst statistics become beta and alpha
+/// only after loading the sums. Retain the eight scalar broadcasts
+/// to even Dst columns. STATE + 256 is free until the merge.
+///
+/// # Safety
+/// TRISC2 owns Dst rows 256..272 and 320..336. STATE contains 16 Rows
+/// at 12-byte stride. Use this only for nonempty full 64-key panels.
+#[inline(never)]
+unsafe fn full_state() {
+    const C: [f32; 7] = [SCALE, core::f32::consts::LOG2_E, 12582912., op::HI, op::LO, -80., 1.];
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "flw ft0,0({c})", "flw ft1,4({c})", "flw ft2,8({c})", "flw ft3,12({c})",
+            "flw ft4,16({c})", "flw ft5,20({c})", "flw ft6,24({c})",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v4,({d}),{ds}", "vlse32.v v8,({s}),{ss}",
+            "vfmul.vf v4,v4,ft0", "vfsub.vv v12,v4,v8", "vmflt.vv v0,v4,v8",
+            "vfmax.vv v4,v4,v8", "vsse32.v v4,({s}),{ss}",
+            "vfabs.v v12,v12", "vfneg.v v12,v12", "vfmax.vf v12,v12,ft5",
+            "vfmul.vf v16,v12,ft1", "vfadd.vf v16,v16,ft2", "vsll.vi v20,v16,23",
+            "vfsub.vf v16,v16,ft2", "vfnmsac.vf v12,ft3,v16", "vfnmsac.vf v12,ft4,v16",
+            "flw ft7,0({p})", "vfmv.v.f v16,ft7",
+            ".set tail_coeff,4", ".rept 7", "flw ft7,tail_coeff({p})", "vfmv.v.f v24,ft7",
+            "vfmadd.vv v16,v12,v24", ".set tail_coeff,tail_coeff+4", ".endr",
+            "vadd.vv v16,v16,v20", "vfmv.v.f v8,ft6",
+            "vmerge.vvm v12,v8,v16,v0", "vmerge.vvm v4,v16,v8,v0",
+            "vlse32.v v24,({sum}),{ds}", "vlse32.v v20,({y}),{ss}",
+            "vfmul.vv v24,v24,v12", "vfmacc.vv v24,v20,v4",
+            "vsse32.v v24,({y}),{ss}", "vsse32.v v4,({a}),{ss}", "vse32.v v12,({beta})",
+            "fence rw,rw", "2:", "lw {b},0({beta})", "lw {alpha},8({s})",
+            ".set tlane,0",".rept 8","sw {b},tlane({d})", "sw {alpha},tlane({sum})",
+            ".set tlane,tlane+8",".endr",
+            "addi {d},{d},64","addi {sum},{sum},64","addi {s},{s},12","addi {beta},{beta},4",
+            "bne {s},{end},2b","fence rw,rw", ".option pop",
+            c=in(reg)C.as_ptr(),p=in(reg)op::POLY.as_ptr(),ds=in(reg)64,ss=in(reg)12,
+            d=inout(reg)0xffbdc000u32=>_,sum=inout(reg)0xffbdd000u32=>_,
+            s=inout(reg)STATE=>_,y=in(reg)STATE+4,a=in(reg)STATE+8,end=in(reg)STATE+16*12,
+            beta=inout(reg)STATE+256=>_,b=out(reg)_,alpha=out(reg)_,options(nostack)
+        );
+        super::hw_nvfp4::pack_p(16);
+    }
+}

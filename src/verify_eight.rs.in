@@ -1,0 +1,351 @@
+// Seven workers per (node, GQA group). Split by head for RoPE and
+// the masked suffix, by 64-token panel for the immutable BFP8 prefix.
+fn verify_attention<const H: u32, const WIDTH: u32>(team: &mut Team<WIDTH>, l: u32, pos: u32) {
+    use super::super::fpu_attn as f;
+    let t = team.t;
+    let owner = t % 8;
+    let group = t / 8 % 2;
+    let rank = t / 16;
+    let root = t % 16;
+    let meta = 0x1cc00 + owner * 16;
+    let depth = unsafe { (meta as *const u32).read_volatile() };
+    let lo = if l % 4 == 3 { 0 } else { (pos + depth).saturating_sub(2047) / 64 };
+    let blocks = pos.div_ceil(64) - lo;
+    let short = pos <= 24 || unsafe { (0x1cc0c as *const u32).read_volatile() == 2 };
+    let parts = if short { 0 } else { blocks.min(7) };
+    let first = rank * 16 / 7;
+    let end = (rank + 1) * 16 / 7;
+    let off = group * 8192 + first * 512;
+    let size = (end - first) * 512;
+    // FP32 prefix occupies at most [0x70000,0xb0000), after the QKV
+    // inboxes have retired. The masked tree follows it below Y.
+    let kv = if short { 0xb0000 } else { 0x60000 };
+    if rank < 7 {
+        if H == 0 {
+            for i in 0..4 {
+                unsafe { ((f::CTRL + i * 64) as *mut u32).write_volatile(0) }
+            }
+            if t >= 8 {
+                for a in [Y + off, Y + 18432 + off] {
+                    transfer(t, a, owner, a, size, false, One);
+                }
+            }
+        }
+        rendezvous();
+        // For a small FP32 prefix the GQA leaders prefetched the
+        // prefix during projection. Pull it while TRISC2 rotates Q.
+        if short && H == 0 {
+            if pos <= 24 {
+                transfer(t, kv - pos * 2048, root, 0xd4000, pos * 2048, false, One);
+            } else if rank * 32 < pos {
+                let base = rank * 32;
+                let (bank, addr) = att::address(l, base);
+                stream_io(t, bank, addr, kv - (pos - base) * 2048,
+                          (pos - base).min(32) * 2048, false);
+            }
+        }
+        if H == 4 {
+            let s = data(S, 8);
+            scale(Y + off, size / 4, s[0]);
+            scale(Y + 18432 + off, size / 4, s[3]);
+            for i in first..end {
+                rotate_head(Y + group * 8192 + i * 512, l % 4 != 3, true, 0x1c800);
+            }
+            if t < 8 {
+                scale(Y + 16384, 256, s[1]);
+                scale(Y + 17408, 256, s[2]);
+                for i in 0..2 {
+                    rotate_head(Y + 16384 + i * 512, l % 4 != 3, false, 0x1c800);
+                }
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            send(t, Y + off, root, f::Q + off, size);
+            if t < 8 {
+                io(t, Y + 16384, 0xd6200000 + (l * 64 + t) * 2048, 2048, true);
+                send(t, Y + 16384, 0, kv + t * 2048, 2048);
+            }
+        }
+    }
+    team.sync();
+    if H == 0 && t == 0 {
+        broadcast(kv, 8 * 2048);
+    }
+    if H == 0 && short && pos > 24 && rank < 7 {
+        for chunk in 0..pos.div_ceil(32) {
+            if chunk != rank {
+                let remaining = pos - chunk * 32;
+                let a = kv - remaining * 2048;
+                transfer(t, a, root + chunk * 16, a, remaining.min(32) * 2048, false, One);
+            }
+        }
+    }
+    if rank < parts {
+        if H == 0 && rank != 0 {
+            let q = f::Q + group * 8192;
+            transfer(t, q, root, q, 8192, false, One);
+        }
+        rendezvous();
+        if H != 1 {
+            let (start, stop) = batch_range(rank, parts, blocks);
+            let job = f::Job {
+                layer: l, start: pos - 1, tokens: 1, first: (lo + start) * 64,
+                blocks: stop - start, bank: 0, address: depth + 1, leader: 0,
+                rows: 1, cols: 1, partial: 1, shards: 1,
+            };
+            unsafe { f::decode::<H, true, DefaultCache>(t, job, group, ATTENTION_PHASES) }
+        }
+    }
+    team.sync();
+    // Pull only this worker's heads. Keep partials separate from OUT
+    // until every peer has finished reading its panel.
+    if rank < 7 {
+        if H == 0 {
+            for i in 0..parts {
+                let peer = root + 16 * i;
+                transfer(t, f::MERGE + i * 2048, peer, f::OUT + first * 512, size, false, One);
+                transfer(t, f::MERGE_STATS + i * 192, peer, f::STATE, 192, false, One);
+            }
+        }
+        rendezvous();
+        if H == 4 {
+            let mask = unsafe { ((meta + 4) as *const u32).read_volatile() };
+            for h in first..end {
+                let a = Y + group * 8192 + h * 512;
+                let q = data(a, 128);
+                if short {
+                    let kv = kv - pos * 2048;
+                    let n = 8;
+                    let h = h + group * 16;
+                    // Match the unsharded forward image's FP32 online recurrence.
+                    // Every ancestor precedes its child. Skip siblings without
+                    // including their scores in the running maximum or denominator.
+                    let base = kv + h / 16 * 512;
+                    let mut state = att::Online::new(data(0xd0000, 128));
+                    for j in 0..pos + n {
+                        if j < pos || mask & (1 << (j - pos)) != 0 {
+                            let k = base + j * 2048;
+                            state.push(q, data(k, 128), data(k + 1024, 128));
+                        }
+                    }
+                    state.finish(data(Y + 18432 + h * 512, 128));
+                    q.copy_from_slice(data(0xd0000, 128));
+                    continue;
+                }
+                let mut state = att::Online::new(data(0xd0000, 128));
+                for i in 0..parts {
+                    state.merge(data(f::MERGE + i * 2048 + (h-first)*512, 128),
+                                data(f::MERGE_STATS + i * 192 + h * 12, 3));
+                }
+                for j in 0..8 {
+                    if mask & (1 << j) != 0 {
+                        let k = kv + j * 2048 + group * 512;
+                        state.push(q, data(k, 128), data(k + 1024, 128));
+                    }
+                }
+                state.finish(data(a + 18432, 128));
+                q.copy_from_slice(data(0xd0000, 128));
+            }
+        }
+        rendezvous();
+        if H == 0 && t >= 8 {
+            send(t, Y + off, owner, Y + off, size);
+        }
+    }
+    team.sync();
+    if H == 0 && t < 8 {
+        for i in 0..8 {
+            send(t, Y + i * 2048, i, 0x58000 + t * 2048, 2048);
+        }
+    }
+    team.sync();
+}
+// Standalone FP32 verifier
+// All workers consume a common FP32 prefix, followed by masked tree KV.
+// Four spare tiles fetch one contiguous stripe apiece while queries rotate.
+fn verify_attention<const H: u32, const WIDTH: u32>(team: &mut Team<WIDTH>, l: u32, pos: u32) {
+    let t = team.t;
+    let n = NODES;
+    let parts = 112 / n;
+    let owner = t % n;
+    let rank = t / n;
+    let first = rank * 32 / parts;
+    let end = (rank + 1) * 32 / parts;
+    // After projection the prefix can use [0x70000, 0xb0000). The
+    // speculative rows follow it, below the QKV output at Y.
+    let kv = 0xb0000 - pos * 2048;
+    let tree: u32 = 0x1cc00;
+    if t < 112 {
+        if H == 0 && t >= n {
+            for a in [Y, Y + 18432] {
+                let b = a + first * 512;
+                transfer(t, b, owner, b, (end - first) * 512, false, One);
+            }
+        }
+        rendezvous();
+        if H == 4 {
+            let s = data(S, 8);
+            scale(Y + first * 512, (end - first) * 128, s[0]);
+            scale(Y + 18432 + first * 512, (end - first) * 128, s[3]);
+            for h in first..end {
+                rotate_head(Y + h * 512, l % 4 != 3, true, 0x1c800);
+            }
+            if t < n {
+                scale(Y + 16384, 256, s[1]);
+                scale(Y + 17408, 256, s[2]);
+                for i in 0..2 {
+                    rotate_head(Y + 16384 + i * 512, l % 4 != 3, false, 0x1c800);
+                }
+            }
+        }
+        rendezvous();
+        if H == 0 && t < n {
+            io(t, Y + 16384, 0xd6200000 + (l * 64 + t) * 2048, 2048, true);
+            send(t, Y + 16384, 119, 0xb0000 + t * 2048, 2048);
+        }
+    } else if H == 0 && (t - 112) * 32 < pos {
+        let start = (t - 112) * 32;
+        let (bank, addr) = att::address(l, start);
+        let a = kv + start * 2048;
+        let size = (pos - start).min(32) * 2048;
+        stream_io(t, bank, addr, a, size, false);
+        send(t, a, 119, a, size);
+    }
+    team.sync();
+    // Publish all stripes and node KV only after the writers finish.
+    if H == 0 && t == 119 {
+        unsafe {
+            tt::transfers_on(t, One, |q| {
+                let mut a = kv;
+                while a < 0xb0000 + n * 2048 {
+                    let size = (0xb0000 + n * 2048 - a).min(131072);
+                    let buf = loc(a, size);
+                    q.multicast(One, buf, Mesh::ALL, buf, false, tt::Axis::X)
+                        .ok()
+                        .unwrap();
+                    a += size;
+                }
+            });
+        }
+    }
+    team.sync();
+    if t < 112 {
+        if H == 4 {
+            for h in first..end {
+                let q = data(Y + h * 512, 128);
+                let mask = unsafe { ((tree + owner * 16 + 4) as *const u32).read_volatile() };
+                let base = kv + h / 16 * 512;
+                // Online::push uses exactly one nontrivial exponential at
+                // each key. Its argument depends only on the running maximum.
+                // At most 128 keys per plane. The PV loop loads beta
+                // exactly 512 bytes above its corresponding alpha.
+                let scores = data(0xd0200, pos);
+                let deltas = data(0xd0400, pos);
+                let alpha = data(0xd0600, pos);
+                let beta = data(0xd0800, pos);
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..pos {
+                    let d = ops::dot(q, data(base + j * 2048, 128));
+                    let inv = core::f32::consts::FRAC_1_SQRT_2 / 8.;
+                    let a = ops::mul(d, inv);
+                    let x = ops::madd(inv, ops::madd(-a, 8. * core::f32::consts::SQRT_2, d), a);
+                    let i = j as usize;
+                    scores[i] = x;
+                    deltas[i] = if ops::less(max, x) {
+                        let delta = ops::sub(max, x);
+                        max = x;
+                        delta
+                    } else {
+                        ops::sub(x, max)
+                    };
+                }
+                // All deltas are nonpositive. A zero reference and unit
+                // scale reuse vector exp without a second score scaling.
+                let c = [1., core::f32::consts::LOG2_E, ops::HI, ops::LO, -80.];
+                unsafe {
+                    crate::user::ondevice_ops::rvv::softmax_weights(
+                        deltas,
+                        &c,
+                        ops::POLY.as_ptr(),
+                        0.,
+                    );
+                }
+                let mut sum = 0.;
+                max = f32::NEG_INFINITY;
+                for i in 0..pos as usize {
+                    let x = scores[i];
+                    let high = ops::less(max, x);
+                    // Vector exp clamps at exp(-80) ~ 1.805e-35.
+                    // Recompute that tail, including the initial -inf.
+                    let w = if ops::less(deltas[i], 2e-35) {
+                        ops::exp(if high {
+                            ops::sub(max, x)
+                        } else {
+                            ops::sub(x, max)
+                        })
+                    } else {
+                        deltas[i]
+                    };
+                    let (a, b) = if high {
+                        max = x;
+                        (w, 1.)
+                    } else {
+                        (1., w)
+                    };
+                    alpha[i] = a;
+                    beta[i] = b;
+                    sum = ops::madd(sum, a, b);
+                }
+                // Two 32-lane segments stay in registers throughout the prefix.
+                for off in [0, 256] {
+                    unsafe {
+                        core::arch::asm!(
+                            ".option push", ".option arch,+f,+zve32f",
+                            "vsetvli t0,zero,e32,m8,ta,ma",
+                            "vmv.v.i v0,0", "vmv.v.i v8,0",
+                            "2:", "flw ft0,0({s})","flw ft1,512({s})", "vle32.v v16,({v})",
+                            "addi {v},{v},128","vle32.v v24,({v})",
+                            "vfmul.vf v0,v0,ft0","vfmul.vf v8,v8,ft0",
+                            "vfmacc.vf v0,ft1,v16","vfmacc.vf v8,ft1,v24",
+                            "addi {s},{s},4","addi {v},{v},1920","bne {s},{end},2b",
+                            "vse32.v v0,({dst})","addi {dst},{dst},128","vse32.v v8,({dst})",
+                            ".option pop",
+                            out("t0") _,s=inout(reg)alpha.as_ptr()=>_,
+                            end=in(reg)alpha.as_ptr().add(pos as usize),
+                            v=inout(reg)base+1024+off=>_,dst=inout(reg)0xd1000u32+off=>_,
+                        )
+                    }
+                }
+                // Resume the same recurrence with visible ancestors.
+                let mut state = att::Online::new(data(0xd0000, 128));
+                state.merge(data(0xd1000, 128), &[max, sum, 0.]);
+                for j in 0..n {
+                    if mask & (1 << j) != 0 {
+                        let k = base + (pos + j) * 2048;
+                        state.push(q, data(k, 128), data(k + 1024, 128));
+                    }
+                }
+                state.finish(data(Y + 18432 + h * 512, 128));
+                q.copy_from_slice(data(0xd0000, 128));
+            }
+        }
+        rendezvous();
+        if H == 0 {
+            // Send straight to Stage X, splitting on four-head boundaries.
+            let mut i = first;
+            while i < end {
+                let next = end.min((i / 4 + 1) * 4);
+                send(
+                    t,
+                    Y + i * 512,
+                    i / 4,
+                    0x58000 + owner * 2048 + i % 4 * 512,
+                    (next - i) * 512,
+                );
+                i = next;
+            }
+        }
+    }
+    team.sync();
+}

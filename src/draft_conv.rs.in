@@ -1,0 +1,104 @@
+fn conv<const H: u32>(team: &mut Team<0>, base: u32, post: bool, shift: u32) {
+    let t = team.t;
+    let owner = t % 16;
+    let offset = t / 16 * 4096;
+    let size = 4096.min(ROW.saturating_sub(offset));
+    const COEFF: u32 = 0x76000;
+    // The pre-convolution input is published by dynamic. Post-conv
+    // must wait for the last projection's scaling before any peer reads.
+    if post {
+        team.sync();
+    }
+    if H == 0 && size != 0 {
+        if t >= 16 {
+            transfer(t, Y + offset, owner, Y + offset, size, false, tt::Noc::One);
+        }
+        // A plane is 416 biases (6.5 tiles). The second tap starts
+        // halfway through a tile, so it can span two adjacent tiles.
+        let first = post as u32 * 13 + t / 16;
+        for j in 0..if size == 4096 { 3 } else { 2 } {
+            let tile = first + if j == 0 { 0 } else { 5 + j };
+            transfer(
+                t,
+                COEFF + j * 2048,
+                tile,
+                Q + owner / 8 * 2048,
+                2048,
+                false,
+                tt::Noc::One,
+            );
+        }
+        if owner != 0 {
+            transfer(
+                t,
+                0x118000,
+                owner - 1,
+                Y + offset,
+                size,
+                false,
+                tt::Noc::One,
+            );
+        }
+        for r in 0..2 {
+            stream_io(
+                t,
+                t / 16,
+                base + r * ROW + offset,
+                WEIGHT + r * 4096,
+                size,
+                false,
+            );
+        }
+    }
+    team.sync();
+    if H == 4 && size != 0 {
+        let bias = |tap: usize, i: usize| {
+            let col = i + tap * 32;
+            let tile = tap + col / 64;
+            data(COEFF, 1536)[tile * 512 + col % 64 / 16 * 128 + owner as usize % 8 * 16 + col % 16]
+        };
+        for i in 0..size / 64 {
+            // Each face has 16 independent channels. Keep the original
+            // multiply, then one fused multiply-add for the previous row.
+            let x = Y + offset + i * 64;
+            let w = WEIGHT + i * 64;
+            let prev = 0x118000 + i * 64;
+            unsafe {
+                core::arch::asm!(
+                    ".option push", ".option arch,+f,+zve32f",
+                    "vsetivli zero,16,e32,m4,ta,ma",
+                    "fmv.w.x ft0,{b0}", "fmv.w.x ft1,{b1}",
+                    "vle32.v v4,({x})", "vle32.v v8,({w0})",
+                    "vfadd.vf v8,v8,ft0", "vfmul.vv v4,v4,v8",
+                    "beqz {row},2f",
+                    "vle32.v v12,({prev})", "vle32.v v16,({w1})",
+                    "vfadd.vf v16,v16,ft1", "vfmacc.vv v4,v12,v16",
+                    "2:", "vse32.v v4,({x})", ".option pop",
+                    x=in(reg)x, prev=in(reg)prev, row=in(reg)owner,
+                    w0=in(reg)w, w1=in(reg)w+4096,
+                    b0=in(reg)bias(0,i as usize).to_bits(),
+                    b1=in(reg)bias(1,i as usize).to_bits(),
+                    options(nostack)
+                );
+            }
+        }
+    }
+    rendezvous();
+    if H == 0 && size != 0 && (t >= 16 || shift != 0) {
+        send(
+            t,
+            Y + offset,
+            owner + shift,
+            if shift == 0 { Y } else { 0x130000 } + offset,
+            size,
+        );
+    }
+    team.sync();
+    if H == 4 && shift != 0 && t < shift + 16 {
+        copy(Y, if t < shift { TARGET } else { 0x130000 }, ROW);
+    }
+    if H == 4 && t < 16 && post {
+        ops::residual_add(data(R, 6656), data(Y, 6656));
+    }
+    // R and Y next feed only this same TRISC2 before the next sync.
+}

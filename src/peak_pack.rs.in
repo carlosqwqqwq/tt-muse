@@ -1,0 +1,16 @@
+            // 16 destinations per run. One UNPACR strip needs a 4-way
+            // deinterleave: s/64*64 + s/16%4 + 4*(s%16). Advance ADC.Y
+            // by 4 for each PACR and reset the selector just once per run.
+            // Only the final PACR closes the exponent and data streams.
+            op(0xb2260004);
+            for i in 0..16 {
+                op(0x50840000+(i/4)*64+i%4);
+                if i==0 {
+                    op(0x040000f3);
+                    unsafe {crate::tt_bare::tensix_seq!(repeat 15; 0x41008100u32)}
+                } else {
+                    op(0x040000f0);
+                }
+                op(0x41000100+u32::from(i==15));
+            }
+            op(0xb2260000);

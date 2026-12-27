@@ -1,0 +1,44 @@
+    // One outstanding write per BRISC, on NoC1 buffer 2 / ID 4.
+    // Publish only after expansion has retired PACR. X multicast uses
+    // an aggregate ACK counter, so H1 must first release this generation
+    // on QKV. Other products issue X sends on disjoint relay tiles.
+    // The last barrier precedes any overwrite of the source in L1.
+    #[inline(never)]
+    fn seed_post(t:u32,owner:u32,src:u32,weight:u32,release:u32) {
+        if release!=0 {counter(X_FREE).wait(release);}
+        let b = 0xffb31000u32;
+        let set = |off,v| unsafe {crate::tt_bare::dataflow::write_command(b,off,v)};
+        let read = |addr:u32| unsafe {(addr as *const u32).read_volatile()};
+        let bank=owner%8;
+        let panel=seed_panel(weight-BASE,LAYER_BYTES);
+        let dst=RING+panel*PANEL8;
+        let port=super::super::peak_wire::gddr_xy(owner,bank);
+        let fence=crate::tt_bare::fence;
+        seed_wait();
+        let _=read(src+PANEL8-4);
+        fence();
+        set(4,0);
+        set(8,projection_xy(t));
+        set(16,0);
+        set(20,port);
+        set(24,4<<10);
+        set(28,0x92 | ((bank&3)<<13));
+        set(36,0);
+        let mut offset=0;
+        while offset<PANEL8 {
+            set(0,src+offset);
+            set(12,dst+offset);
+            set(32,(PANEL8-offset).min(16384));
+            fence();
+            set(64,1);
+            while read(b+64)!=0 {}
+            offset+=16384;
+        }
+    }
+    fn seed_wait() {
+        unsafe {
+            while (0xffb30250 as *const u32).read_volatile()&255!=0 {}
+        }
+        crate::tt_bare::fence();
+    }
+

@@ -1,0 +1,19 @@
+if row_pack {
+                                    // Swizzled Dst32 permits PACR to gather rows
+                                    // r, r+8, r+16 and r+24 into one token.
+                                    direct_cfg(13, 16384);
+                                    fence();
+                                    op(0x5480000f + (s & 1) * 64);
+                                    op(0xb2280001);
+                                    for g in 0..core::hint::black_box(8) {
+                                        op(0x50840000 + g * 32);
+                                        unsafe {
+                                            crate::tt_bare::tensix_seq!(repeat 7; 0x41038000u32)
+                                        }
+                                        op(0x41038000 + u32::from(g == 7));
+                                    }
+                                    op(0xa2420008);
+                                    op(0xb2280000);
+                                } else {
+                                    pack_rows::<FAST>((s & 1) * 256, 16384);
+                                }

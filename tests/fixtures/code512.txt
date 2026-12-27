@@ -1,0 +1,44 @@
+"""Run exclusively on one P150a, with an existing release build."""
+from pathlib import Path
+import os, re, subprocess, sys
+out = Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=False)
+exe = os.getenv("MUSE_EXE", "target/release/tt-muse")
+assistant = os.getenv("ASSISTANT", "./Muse-Glimmer-1.5-30B-NVFP4-assistant")
+prompts = {
+    "EN": "Explain how a CPU cache works and why memory locality matters.",
+    "JA": "日本語で、コンピューターの仕組みを詳しく説明してください。",
+    "code": "Write a complete Python implementation of a binary search tree with insert, delete, traversal and unit tests.\nclass Node:",
+    "math": "Explain the proof of the Pythagorean theorem in detail, then derive the law of cosines with examples.",
+    "repeat": "Continue this list through item 100, one per line:\nitem 001: active\nitem 002: active\nitem 003: active\nitem 004: active\n",
+}
+
+
+def run(name, args):
+    path = out / (name + ".txt")
+    cmd = [exe, "--device", "--greedy", "--bench", "--max-tokens", "128", *args]
+    result = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env={**os.environ, "OPENBLAS_NUM_THREADS": "4"},
+    )
+    path.write_bytes(result.stdout)
+    if result.returncode:
+        raise RuntimeError(result.stdout.decode()[-1000:])
+    data = path.read_text()
+    print(name, data.splitlines()[-1], flush=True)
+    return re.findall(r"^token \d+ id=(\d+)", data, re.M)
+
+
+refs = {}
+for mode in ["plain", "dynamic", "expected31", "linear", "expected15", "expected63"]:
+    for name, prompt in prompts.items():
+        args = ["--prompt", prompt]
+        if mode != "plain":
+            args += ["--assistant", assistant, "--tree-mode"]
+            if mode.startswith("expected"):
+                args += ["expected", "--tree-budget", mode[8:]]
+            else:
+                args += [
+
+Write a complete Python implementation of a binary search tree with insert, delete, traversal and unit tests.
+class Node:

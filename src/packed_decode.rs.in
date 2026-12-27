@@ -1,0 +1,186 @@
+// NCRISC requests KV through the BRISC ring. Three TRISCs consume each
+// panel. The matrix format's high bits carry the height only
+// inside this image, and are stripped before writing unpack descriptors.
+#[inline(never)]
+pub unsafe fn decode_shared<const H: u32, C: super::engine::Cache>(
+    tile: u32,
+    j: Job,
+    group: u32,
+    phases: u32,
+) {
+    use super::hw_nvfp4 as hw;
+    use super::schedule::*;
+    use crate::tt_bare::trisc2::rvv;
+    unsafe {
+        let sem = |i| tt::Semaphore::new(local(CTRL + i * 64u32, 64)).unwrap();
+        let io = tt::Barrier::new(sem(0u32), sem(1u32), 4).unwrap();
+        let math = tt::Barrier::new(sem(2u32), sem(3u32), 3).unwrap();
+        let packed = j.tokens > 1;
+        let rows = if packed { 64 } else { 16 };
+        let bytes = kv_bytes(C::MILLION, j.layer);
+        let (fmt, phases) = kv_matrix(bytes, phases);
+        let fmt = fmt | ((packed as u32) << 31);
+        let slot = |i: u32| KV + (i % 3) * bytes;
+        if H == 0 {
+            for i in 0..j.blocks {
+                let block = j.first / 64 + i;
+                // All head slices at this split consume exactly the same
+                // panel. A follower pulls from the leader's L1. Do not
+                // publish a second ready signal until the first transfer
+                // is acknowledged. Three slots keep the TRISCs independent.
+                use super::engine::device::{counter, send, transfer};
+                let slices = if packed && j.leader != 0 { j.tokens / 4 } else { 1 };
+                let root = tile / slices * slices;
+                let flag = CTRL + 256;
+                let seq = CTRL + 512;
+                counter(seq).swap(i + 1);
+                if tile == root {
+                    batch_io(tile, packed_bank(j.layer, group, block),
+                        kv_address(C::MILLION, j.layer, block), slot(i), bytes, false);
+                    for r in 1..slices {
+                        counter(flag + r * 64).wait(i);
+                        send(tile, seq, root + r, flag, 64);
+                    }
+                } else {
+                    counter(flag).wait(i + 1);
+                    transfer(tile, slot(i), root, slot(i), bytes, false, tt::Noc::One);
+                    send(tile, seq, root, flag + (tile - root) * 64, 64);
+                }
+                io.wait();
+            }
+        } else {
+            if H == 4 {
+                let src = if packed { G } else { Q + group * 8192 };
+                if VERIFY_FINE {
+                    pack_flash_q(src, rows);
+                } else {
+                    for r in 0..rows {
+                        for f in 0..8 {
+                            rvv::pack_bf16_rne(
+                                region(src + r * 512 + f * 64, 16),
+                                region(LEFT + f * 2048 + r * 32, 16),
+                            );
+                        }
+                    }
+                }
+                region::<Row>(STATE, rows as usize).fill(Row::EMPTY);
+            }
+            let pv = |half| {
+                if packed {
+                    Q + half * 16384u32
+                } else {
+                    RESULT + half * 8192u32
+                }
+            };
+            for i in 0..j.blocks {
+                io.wait();
+                let base = j.first + i * 64;
+                // On global layers the upper bound is pos for every row.
+                // Retain the original depth-dependent lower bound on SWA.
+                let mut bounds = j;
+                bounds.tokens = 1;
+                if base + 64 <= j.start + 1 {
+                    bounds.start += j.address;
+                }
+                let valid = bounds.visible(0, base);
+                let mask = (valid.start * 128 + valid.end) as u32;
+                hw::matrix_run::<H, true, true>(
+                    math,
+                    LEFT,
+                    SCORES + mask * 16,
+                    phases,
+                    false,
+                    1,
+                    true,
+                    slot(i),
+                    8,
+                    i == 0,
+                    // The verifier strips bit 30 before configuring unpack.
+                    fmt | (u32::from(VERIFY_FINE && packed && i + 1 == j.blocks) << 30),
+                );
+                if H == 4 {
+                    if packed && VERIFY_FINE {
+                        if i + 1 == j.blocks {
+                            for r in 0..64 {
+                                let row = &mut *(STATE as *mut Row).add(r);
+                                row.max = 0.;
+                                row.sum = (0xffbdd000u32 as *const f32).add(16 * r).read_volatile();
+                            }
+                        }
+                    } else if packed {
+                        prefill_state();
+                        if i > 0 {
+                            rescale_pv();
+                        }
+                    } else {
+                        block_state(16);
+                        if i > 0 {
+                            for r in 0..16 {
+                                broadcast(320, r, (*(STATE as *const Row).add(r)).alpha);
+                            }
+                            crate::tt_bare::fence();
+                        }
+                    }
+                }
+                for half in 0..2 {
+                    hw::matrix_run::<H, true, true>(
+                        math,
+                        P,
+                        pv(half),
+                        phases,
+                        if packed { i != 0 } else { i == 0 },
+                        1,
+                        true,
+                        slot(i) + (half + 2) * (bytes / 4),
+                        4,
+                        false,
+                        fmt,
+                    );
+                }
+            }
+            if H == 4 {
+                if !packed {
+                    hw::spill::<true>();
+                }
+                for half in 0..2 {
+                    for r in 0..rows {
+                        crate::user::ondevice_ops::rvv::untilize_4x16_f32(
+                            pv(half) + r / 8 * 2048 + r % 8 * 64,
+                            OUT + r * 512 + half * 256,
+                        );
+                    }
+                }
+            }
+        }
+        io.wait();
+    }
+}
+// Fixed-reference splits share the same scale, so their sufficient
+// statistics add directly. Online splits still need a common maximum.
+pub unsafe fn merge_global(row: u32, count: usize) {
+    unsafe {
+        for i in 0..count as u32 {
+            let x = &mut *((STATE + (row + i) * 12) as *mut Row);
+            let y = &*((Q + (row + i) * 12) as *const Row);
+            if VERIFY_FINE {
+                x.sum = op::add(x.sum, y.sum);
+                op::residual_add(region(OUT + (row + i) * 512, 128), region(G + i * 512, 128));
+                continue;
+            }
+            let (a, b) = if op::less(x.max, y.max) {
+                let a = op::exp(op::sub(x.max, y.max));
+                x.max = y.max;
+                (a, 1.)
+            } else {
+                (1., op::exp(op::sub(y.max, x.max)))
+            };
+            x.sum = op::madd(x.sum, a, op::mul(y.sum, b));
+            crate::user::ondevice_ops::rvv::update_128(
+                region(OUT + (row + i) * 512, 128),
+                region(G + i * 512, 128),
+                a,
+                b,
+            );
+        }
+    }
+}

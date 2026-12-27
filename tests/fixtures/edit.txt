@@ -1,0 +1,10 @@
+Rewrite the function below, changing only the final return to return result.strip().
+
+def normalize(path, prefix):
+    parts = path.split("/")
+    result = prefix + "/".join(part for part in parts if part and part != ".")
+    return result
+
+Updated function:
+
+def normalize(path, prefix):

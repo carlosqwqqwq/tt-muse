@@ -1,0 +1,182 @@
+// TRISC0 produces all gate denominators per head. TRISC2 consumes
+// the first 32 for an early reciprocal pass. TRISC2 produces the inverse factors and angles.
+// Publish both to each other before running rotation and reciprocal
+// in parallel. The flash rendezvous then protects per-token scratch.
+#[cfg(target_arch = "riscv32")]
+pub unsafe fn prepare_queries<const ROLE: u32>(hart: u32, q: u32, rot: bool, ticket: u32) {
+    unsafe {
+        let gates = tt::Semaphore::new(local(CTRL + 17 * 64, 64)).unwrap();
+        let angles = tt::Semaphore::new(local(CTRL + 19 * 64, 64)).unwrap();
+        if ROLE == 4 {
+            angles.swap(ticket);
+            gates.wait(ticket);
+            sigmoid_flash(q + 18432, 32, 1);
+        } else if ROLE == 2 && hart == 2 {
+            gates.swap(ticket);
+            angles.wait(ticket);
+            super::hw_nvfp4::rotate_queries(q, rot);
+        }
+    }
+}
+
+/// Query blocks have 64 or 16 rows. BRISC advances the KV stream together
+/// with three TRISCs. NCRISC is outside both barriers. The leader reads
+/// old cache data from GDDR, and new immutable panels from writer L1.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+pub unsafe fn run_wide<const ROLE: u32>(hart: u32, tile: u32) {
+    // The math and unpack harts share scalar scheduling. Issue each
+    // product through the appropriate static matrix specialization.
+    macro_rules! product {
+        ($($arg:expr),* $(,)?) => {
+            match (ROLE, hart) {
+                (2, 2) => hw::matrix_run::<2, true, false>($($arg),*),
+                (2, _) => hw::matrix_run::<3, true, false>($($arg),*),
+                _ => hw::matrix_run::<4, true, false>($($arg),*),
+            }
+        };
+    }
+    use super::{hw_nvfp4 as hw, schedule::{ATTENTION_PHASES, BLOCK, packed_kv}};
+    use tt::{Barrier, Dram, Group, Mesh, Noc, Peer, Semaphore};
+    unsafe {
+        let j = (JOB as *const Job).read();
+        let sem = |i: u32| Semaphore::new(local(CTRL + i * 64, 64)).ok().unwrap();
+        let io = Barrier::new(sem(0), sem(1), 4).ok().unwrap();
+        let math = Barrier::new(sem(2), sem(3), 3).ok().unwrap();
+        // GROUP_BYTES occupies slots 4..=12. Monotone counters let
+        // BRISC publish up to six panels ahead of a tile's TRISCs.
+        let ready = sem(13);
+        let retired = sem(14);
+        let progress = sem(15);
+        let beta = sem(16);
+        let packed = sem(18);
+        let slot = kv_slot;
+        if ROLE == 0 {
+            let mesh = Mesh::new(j.leader, j.rows, j.cols).ok().unwrap();
+            let mut group = Group::new(tile, mesh, local(CTRL + 256, tt::GROUP_BYTES)).ok().unwrap();
+            tt::transfers(tile, |q| {
+                for i in 0..j.blocks {
+                    let dst = local(slot(i), BLOCK);
+                    if tile == j.leader {
+                        let block = j.first / 64 + i;
+                        let e = if let Some(t) = writer(j.address, j.leader / 6, block) {
+                            q.read(Noc::Zero, Peer::new(t, local(0x70000, BLOCK)).unwrap(), dst)
+                        } else {
+                            let bank = (j.bank + 2 * i) % 8;
+                            q.read(Noc::Zero, Dram::new(bank, packed_kv(j.layer, block), BLOCK).unwrap(), dst)
+                        };
+                        q.wait(e.ok().unwrap()).ok().unwrap();
+                        // Each head owns disjoint columns and a single
+                        // leader. multicast drains transaction ID 15
+                        // before issuing the next transfer on NoC 1.
+                        q.multicast(Noc::One, dst, mesh, dst, false, tt::Axis::Y).unwrap();
+                    }
+                    if batch_finished(i, j.blocks) {
+                        retired.wait(kv_credit(i));
+                        group.barrier(q, Noc::One).unwrap();
+                        ready.swap(i + 1);
+                    }
+                }
+            });
+        } else {
+            let (q, g) = query_buffers(j.shards);
+            let rows = j.tokens;
+            let fmt = 6 | (rows / 8 << 16);
+            let gates = rows;
+            if ROLE == 4 {
+                pack_flash_q(q, rows);
+                region::<Row>(STATE, 64).fill(Row::EMPTY);
+            }
+            let mut first = true;
+            let mut gated = 0;
+            for i in 0..j.blocks {
+                ready.wait(i + 1);
+                let base = j.first + i * 64;
+                if !j.overlaps(base) {
+                    if ROLE == 2 && hart == 2 { retired.swap(i + 1); }
+                    continue;
+                }
+                product!(
+                    math, LEFT, SCORES, ATTENTION_PHASES, false, 1, true, slot(i), 8, first, fmt,
+                );
+
+                // TRISC2 owns Dst after the QK post/drain. Mask the two
+                // edges in place before TRISC0 consumes the full matrix.
+                let mask = j.prefill_mask(base);
+                if ROLE == 4 && mask != 0 {
+                    hw::mask_dst(rows, j.partial, mask == 32, (-1e30f32).to_bits());
+                }
+                math.wait();
+                // TRISC0 may reuse its two-word UNPACR replay after QK
+                // drains. The first PV re-records it. TRISC1 keeps its
+                // MVMUL replay. TRISC2 operates on disjoint gate L1.
+                if ROLE == 2 && hart == 2 {
+                    hw::block_exp(rows, progress, maximum_ticket(i));
+                } else if ROLE == 4 && gated < gates {
+                    let n = (gates - gated).min(if rows == 16 { 2 } else { 4 });
+                    sigmoid_flash(g + gated * 512 + 128, n, 3);
+                    gated += n;
+                }
+                if ROLE == 4 {
+                    progress.wait(maximum_ticket(i));
+                    for part in 0..rows / 16 {
+                        state_flash(part);
+                    }
+                    // Exponentiation may continue while TRISC2
+                    // publishes beta. The SFPU pack touches the lower
+                    // half only and shares read access to beta.
+                    if mask == 0 {
+                        beta.swap(maximum_ticket(i));
+                    }
+                    progress.wait(maximum_ticket(i) + 1);
+                    for part in 0..rows / 16 {
+                        sum_flash(part);
+                    }
+                    if mask != 0 {
+                        hw::mask_dst(rows, j.partial, mask == 32, 0);
+                    }
+                    beta.swap(maximum_ticket(i) + 1);
+                    if mask == 32 && j.partial + rows == 64 {
+                        region::<Row>(STATE, 64)[(rows - 1) as usize] = Row::EMPTY;
+                    }
+                }
+                // An edge publishes only the second ticket, after
+                // restoring the zero mask. PV needs both tickets so it
+                // cannot overwrite the high half before TRISC2 is done.
+                if ROLE == 2 && hart == 2 {
+                    beta.wait(maximum_ticket(i));
+                    hw::pack_flash_p(rows);
+                    beta.wait(maximum_ticket(i) + 1);
+                    packed.swap(i + 1);
+                } else {
+                    if ROLE == 4 && !first {
+                        rescale_flash(rows);
+                    }
+                    // TRISC1 may start MVMUL once P is packed. TRISC2
+                    // must also keep PACR settings stable until then.
+                    packed.wait(i + 1);
+                }
+                // Both value halves read P, with low/high Dst ownership
+                // passed from MVMUL to PACR by the hardware semaphores.
+                // The next QK claims low Dst only after TRISC2 packs
+                // and releases PV low. The hardware SrcA/B valid bits
+                // synchronize UNPACR and MVMUL between these barriers.
+                product!(
+                    math, P, Q, ATTENTION_PHASES, !first, 2, true,
+                    slot(i) + BLOCK / 2, 4, false, fmt,
+                );
+                // TRISC0 has drained the last UNPACR for this slot.
+                // MVMUL and PACR no longer read the KV panel in L1.
+                if ROLE == 2 && hart == 2 { retired.swap(i + 1); }
+                first = false;
+            }
+            if ROLE == 4 {
+                if gated < gates {
+                    sigmoid_flash(g + gated * 512 + 128, gates - gated, 3);
+                }
+                finish_flash(g, rows);
+            }
+        }
+        io.wait();
+    }
+}

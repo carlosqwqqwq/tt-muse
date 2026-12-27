@@ -1,0 +1,194 @@
+// Reuse the full-width packed pipeline in 128-row waves. Each KV head
+// owns one 8x4 group. Both 128-row and 256-row jobs defer their ring
+// commits until every query has consumed the original SWA history.
+// Pair the two data movers and the two non-vector TRISCs. Their
+// scalar control flow is identical. Separate monomorphizations
+// keep Tensix ops off NCRISC and RVV reachable only from TRISC2.
+#[inline(always)]
+fn flash<const H: u32, const WIDTH: u32, C: Cache>(
+    team: &mut Team<WIDTH>,
+    b: u32,
+    pos: u32,
+    l: u32,
+    offset: u32,
+    mode: bool,
+) {
+    if H < 2 {
+        flash_harts::<0, WIDTH, C>(H, team, b, pos, l, offset, mode);
+    } else if H < 4 {
+        flash_harts::<2, WIDTH, C>(H, team, b, pos, l, offset, mode);
+    } else {
+        flash_harts::<4, WIDTH, C>(H, team, b, pos, l, offset, mode);
+    }
+}
+
+#[inline(never)]
+fn flash_harts<const ROLE: u32, const WIDTH: u32, C: Cache>(
+    hart: u32,
+    team: &mut Team<WIDTH>,
+    _b: u32,
+    pos: u32,
+    l: u32,
+    offset: u32,
+    _big: bool,
+) {
+    use super::super::fpu_attn as f;
+    let t = team.t;
+    use super::super::prefill_tail::{resident_query, resident_token, resident_window};
+    let wave = offset / 2;
+    let writers = WIDTH / 32;
+    let begin = pos / 64;
+    if ROLE == 0 && hart == 0 {
+        if offset == 0 && l % 4 != 3 {
+            io(t, f::DIV, META + 64, 256, false);
+        }
+        for i in (f::CTRL..f::END).step_by(64) {
+            unsafe { (i as *mut u32).write_volatile(0) }
+        }
+    }
+    rendezvous();
+    if offset == 0 {
+        for slot in 0..WIDTH.div_ceil(120) {
+            let token = slot * 120 + t;
+            if token >= WIDTH {
+                break;
+            }
+            let base = Y + slot * 0x28000;
+            if ROLE == 2 && hart == 2 {
+                hw_nvfp4::gate_horner(base + 18432);
+            }
+            if ROLE == 4 {
+                prepare_qk(base, l, pos + token, f::DIV);
+            }
+            if ROLE == 2 && hart == 2 || ROLE == 4 {
+                unsafe { f::prepare_queries::<ROLE>(hart, base, l % 4 != 3, slot + 1) }
+            }
+            rendezvous();
+            if ROLE == 0 && hart == 0 {
+                let kv = base + 16384;
+                // Preserve the native FP32 snapshot for short Decode.
+                if pos + token / 128 * 128 < 1024 {
+                    let (bank, addr) = att::address(l, pos + token);
+                    stream_io(t, bank, addr, kv, 2048, true);
+                }
+                attn_begin(t);
+                // Six strips per KV head and panel. All workers can
+                // compress independently after the scatter completes.
+                for group in 0..2 {
+                    let peer = token / 64 * 2 + group;
+                    for d in 0..6 {
+                        let bytes = if d < 4 { 128 } else { 256 };
+                        let off = if d < 4 { d * 128 } else { d * 256 };
+                        attn_packet(
+                            kv + group * 512 + off,
+                            peer + d * writers,
+                            0x60000 + token % 64 * bytes,
+                            bytes,
+                        );
+                    }
+                }
+                for j in 0..32 {
+                    if j % 16 == 0 {
+                        attn_drain();
+                    }
+                    let (page, peer, row) = resident_query(token, j);
+                    let (q, g) = f::query_buffers(page);
+                    let q = q + row * 512;
+                    let g = g + row * 512;
+                    attn_packet(base + j * 512, peer, q, 512);
+                    attn_packet(base + 18432 + j * 512, peer, g, 512);
+                }
+                attn_drain();
+            }
+        }
+        team.sync();
+        if t < writers * 6 {
+            let d = t / writers;
+            if ROLE == 4 {
+                if d < 4 {
+                    C::pack(l, d);
+                } else {
+                    unsafe {
+                        f::pack_flash_v();
+                    }
+                }
+            }
+            rendezvous();
+            if ROLE == 0 && hart == 0 {
+                let peer = t % writers;
+                attn_begin(t);
+                if d < 4 {
+                    attn_packet(0x68000, peer, 0x70000 + d * 128, 128);
+                    attn_packet(0x68080, peer, 0x70200 + d * 2048, 2048);
+                } else {
+                    attn_packet(0x68000, peer, 0x70000 + (d - 2) * 4352, 4352);
+                }
+                attn_drain();
+            }
+        }
+    }
+    // The next multicast may run as soon as the leader enters the
+    // group barrier. Finish clearing CTRL on every peer first.
+    team.sync();
+
+    if t < 96 && t % 6 < 4 {
+        let group = t % 12 / 6;
+        let (start, head) = resident_token(wave, t, 0);
+        if ROLE == 0 && hart == 0 {
+            let (first, end) = resident_window(l, begin, wave);
+            let job = f::Job {
+                layer: l,
+                start: pos + start,
+                tokens: 64,
+                first: first * 64,
+                blocks: end - first,
+                bank: packed_bank(l, group, first),
+                address: begin,
+                leader: group * 6,
+                rows: 8,
+                cols: 4,
+                partial: 0,
+                shards: wave,
+            };
+            unsafe { (f::JOB as *mut f::Job).write_volatile(job) }
+        }
+        rendezvous();
+        unsafe {
+            if hart != 1 {
+                f::run_wide::<ROLE>(hart, t);
+            }
+        }
+        rendezvous();
+        if ROLE == 0 && hart == 0 {
+            attn_begin(t);
+            for i in 0..64 {
+                let token = start + i;
+                if i == 32 {
+                    attn_drain();
+                }
+                attn_packet(
+                    f::OUT + i * 512,
+                    token % 120,
+                    Y + token / 120 * 0x28000 + head * 512,
+                    512,
+                );
+            }
+            attn_drain();
+        }
+    }
+    team.sync();
+    if (wave + 1) * 128 == WIDTH {
+        if ROLE == 0 && hart == 0 && t < writers {
+            let block = begin + t / 2;
+            stream_io(
+                t,
+                packed_bank(l, t % 2, block),
+                packed_kv(l, block),
+                0x70000,
+                BLOCK,
+                true,
+            );
+        }
+        team.sync();
+    }
+}

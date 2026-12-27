@@ -1,0 +1,13 @@
+                        } else {
+                            // Gate/Up X lives on 0..13 and 52..65. Each of the
+                            // other 78 owners receives four pages of eight strips.
+                            let group = window * 13 + t / 8;
+                            for page in 0..8 {
+                                send(
+                                    t,
+                                    0x30000 + page * 8192,
+                                    group + 13 + page / 4 * 52,
+                                    0x90000 + page % 4 * 65536 + t % 8 * 8192,
+                                    8192,
+                                );
+                            }

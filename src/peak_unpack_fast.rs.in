@@ -1,0 +1,25 @@
+                    // A strip contains 64 K positions of 64 weights.
+                    // Fill rows 0..4, 8..12, ..., 248..252, then the
+                    // complementary sets starting at 4, 12, ..., 252.
+                    // Ch0.Z counts successive K positions. Ch1.Z uses
+                    // stride 128 datums, Ch1.W adds 64 on the second pass.
+                    // 64-datum, 32-byte aligned BFP4 bursts at x2.
+                    direct_cfg(64, 0x100017);
+                    direct_cfg(65, 0x400004);
+                    direct_cfg(66, 8);
+                    direct_cfg(72, 0x817);
+                    direct_cfg(73, 0x13);
+                    direct_cfg(76, base / 16 - 1);
+                    direct_cfg(57, (64 << 16) | 128);
+                    direct_cfg(84, 64 + slot * 16);
+                    fence();
+                    op(0x5420000f | p << 9);
+                    unsafe {
+                        crate::tt_bare::tensix_seq!(0x04000103u32);
+                        crate::tt_bare::tensix_seq!(repeat 16; 0x42088081u32);
+                        crate::tt_bare::tensix_seq!(
+                            0x04000100u32, 0x5420800cu32, 0x04000100u32, 0x04000100u32,
+                            0xa2400006u32,
+                        );
+                    }
+                    drain();

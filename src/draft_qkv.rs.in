@@ -1,0 +1,4 @@
+                // Pre-convolution staged committed and speculative rows together.
+                team.sync();
+                proj::<H>(&mut team, added + width, index, 0, false, native);
+                team.sync();

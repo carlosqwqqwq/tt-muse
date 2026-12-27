@@ -1,0 +1,21 @@
+// Trisc2 writes of a partial FP32 Dst face through an unaligned
+// RVV base can leave future scores visible. Consume up to three
+// scalar words so all vector writes start at 16-byte boundaries.
+#[inline(always)]
+pub fn scalar_prefix(addr: u32, count: u32) -> u32 {
+    (addr.wrapping_neg() / 4 & 3).min(count)
+}
+
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+unsafe fn mask_fill_aligned(addr: u32, bits: u32, count: u32) {
+    let prefix = scalar_prefix(addr, count);
+    unsafe {
+        for k in 0..prefix {
+            ((addr + k * 4) as *mut u32).write_volatile(bits);
+        }
+        if prefix < count {
+            crate::tt_bare::trisc2::rvv::fill_face(addr + prefix * 4, bits, count - prefix);
+        }
+    }
+}

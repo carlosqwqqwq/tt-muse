@@ -1,0 +1,17 @@
+    // Each worker sent two ordered FP32 keys and the winning ID in
+    // its existing cache line. Equal keys give an exact zero gap.
+    let mut top = (0u32, 0u32);
+    let mut second = 0u32;
+    if H == 0 && t > 0 && t <= b {
+        for i in 0..120 {
+            unsafe {
+                let p = (INBOX + i * 64) as *const u32;
+                let candidate = (p.read_volatile(), p.add(1).read_volatile());
+                second = second.max(p.add(2).read_volatile()).max(top.0.min(candidate.0));
+                top = top.max(candidate);
+            }
+        }
+    }
+    // All harts join before TRISC2 returns the runner-up key.
+    if H == 0 { unsafe { (best as *mut u32).write_volatile(second); } }
+    (top.1, top.0)

@@ -1,0 +1,798 @@
+    // This file replaces the width-polymorphic projection only in the
+    // resident_wide and prefill_long_layer images. Both are 512 rows.
+    use super::super::projection_schedule::*;
+    // SEED_IO
+    const SEED: bool = false;
+    const ASSIST_EXPAND: bool = false;
+    const X_GLU: bool = false;
+    const PREFETCH_GLU: bool = false;
+    const EXTRA_W: u32 = 0x80000;
+    const EXTRA_READY: u32 = 0x1b600;
+    const _: () = assert!(0x70000 + EXTRA * 16384 <= EXTRA_W);
+    const DEPTH_X: u32 = 2;
+
+    // One fetch (and one local expansion on the resident path), then
+    // four writes of disjoint replica slots. The per-peer marker is
+    // published after the data has been acknowledged.
+    #[inline(never)]
+    fn share_panel(t: u32, src: u32, n: u32, epoch: u32) {
+        let cmd = 0xffb30800u32;
+        let set = |off,v| unsafe { crate::tt_bare::dataflow::write_command(cmd, off, v) };
+        let fence = crate::tt_bare::fence;
+        unsafe {
+            (EXTRA_READY as *mut u32).write_volatile(epoch);
+            // Read back the L1 store before pushing commands to MMIO.
+            let _ = (EXTRA_READY as *const u32).read_volatile();
+        }
+        fence();
+        set(4,0);
+        set(8,projection_xy(t));
+        set(16,0);
+        set(24,1<<10);
+        set(28,0x12);
+        set(36,0);
+        for (from,to,size) in [(src, EXTRA_W, n), (EXTRA_READY, EXTRA_READY, 64)] {
+            for part in 0..PARTS {
+                set(20, projection_xy(qkv_owner(qkv_share(t), part*EXTRA)));
+                let mut off = 0;
+                while off<size {
+                    set(0,from+off);
+                    set(12,to+off);
+                    set(32,(size-off).min(16384));
+                    fence();
+                    set(64,1);
+                    unsafe { while ((cmd+64) as *const u32).read_volatile()!=0 {} }
+                    off+=16384;
+                }
+            }
+            unsafe {while ((cmd-0x5bc) as *const u32).read_volatile()&255!=0 {}}
+            fence();
+        }
+    }
+
+    // BRISC owns NoC 0's read command buffer and transaction IDs 1/2
+    // between the publication and retirement gates. One ID follows each
+    // L1 slot. As with tt_bare::Transfers, packet payloads are <= 16 KiB.
+    fn panel_read(t: u32, bank: u32, source: (u32,u32,u32), local: u32, id: u32) {
+        let (port, addr, n) = source;
+        let xy = (17 + bank / 4) | ((12 + 3 * (bank % 4) + port) << 6);
+        panel_read_xy(t, xy, addr, n, local, id);
+    }
+
+    #[inline(never)]
+    fn panel_read_xy(t: u32, xy: u32, addr: u32, n: u32, local: u32, id: u32) {
+        let cmd = 0xffb20000u32;
+        let read = |off: u32| unsafe { ((cmd + off) as *const u32).read_volatile() };
+        let set = |off, v| unsafe { crate::tt_bare::dataflow::write_command(cmd, off, v) };
+        if read(0x100) & (1 << 16) != 0 || read(0x240 + id * 4) & 255 != 0 {
+            panic!()
+        }
+        crate::tt_bare::fence();
+        set(4, 0);
+        set(8, xy);
+        set(16, 0);
+        set(20, projection_xy(t));
+        set(24, id << 10);
+        set(28, 0x10);
+        set(36, 0);
+        let mut offset = 0;
+        while offset < n {
+            set(0, addr + offset);
+            set(12, local + offset);
+            set(32, (n - offset).min(16384));
+            crate::tt_bare::fence();
+            set(64, 1);
+            while read(64) != 0 {}
+            offset += 16384;
+        }
+        crate::tt_bare::fence();
+    }
+
+    fn panel_wait(id: u32) {
+        unsafe { while ((0xffb20240 + id * 4) as *const u32).read_volatile() & 255 != 0 {} }
+        crate::tt_bare::fence();
+    }
+
+    // A helper never owns a live X source or either relay. Its eight
+    // 64 KiB output slots begin at 0x20000. The two raw input buffers
+    // at panel(0..2) end at 0x1a000, below the counters.
+    #[inline(never)]
+    fn assist_feed(t: u32, w: u32, k: u32, paired: bool, workers: tt::Barrier) {
+        let count = assist_count(k << paired as u32);
+        let fetch = |job: u32| {
+            let owner = local_group(assist_owner(t, job));
+            let off = assist_panel(owner, k, paired, assist_visit(job));
+            panel_read(
+                t, owner % 8, (x_port(owner), w + off * 18432, 18432),
+                panel(job) + 2048, 1 + job % 2,
+            );
+        };
+        fetch(0);
+        for job in 0..count {
+            panel_wait(1 + job % 2);
+            counter(ASSIST + assist_slot(job) * 64).wait(job / 8);
+            workers.wait();
+            // The other raw slot is free. Start its fetch while this
+            // strip's UNPACR, SFPU and packer are still in flight.
+            if job + 1 < count {
+                fetch(job + 1);
+            }
+            workers.wait();
+            direct_credit(t, assist_owner(t, job), ASSIST, 2, X_REPLY);
+        }
+    }
+
+    // H0 fetches the next panel during matrix execution. A remote
+    // panel uses 0x30000 and must retire before the next remote read.
+    // A local expansion into 0x40000 always separates two remote ones.
+    // H1 owns NoC 1 command buffer 0. All helper credits use buffer 2
+    // and are consumed before the last team barrier.
+    #[inline(never)]
+    fn assist_dma(t: u32, w: u32, k: u32, paired: bool, workers: tt::Barrier, bfp: bool) {
+        let count = k << paired as u32;
+        let owner = local_group(t);
+        for n in 0..=count {
+            if n > 0 {
+                if !assist_remote(t, n - 1) {
+                    workers.wait();
+                    workers.wait();
+                }
+                workers.wait();
+            }
+            if n < count {
+                if assist_remote(t, n) {
+                    let slot = t / 13;
+                    let from = assist_source(t);
+                    counter(ASSIST).wait(n.div_ceil(3));
+                    // A full BF16 panel occupies exactly one helper slot.
+                    // The local copy ends where the next expansion starts.
+                    let bytes = if bfp { PANEL8 } else { 65536 };
+                    panel_read_xy(t, projection_xy(from), 0x20000 + slot * 65536, bytes, 0x30000, 1);
+                    panel_wait(1);
+                    if n + 3 < count {
+                        direct_credit(t, from, ASSIST + slot * 64, 2, X_REPLY);
+                    }
+                } else {
+                    let off = assist_panel(owner, k, paired, n);
+                    panel_read(t, owner % 8, (x_port(owner), w + off * 18432, 18432), panel(n) + 2048, 1);
+                    panel_wait(1);
+                }
+            }
+            if n > 0 {
+                workers.wait();
+            }
+        }
+    }
+
+    // Long QKV holds two K panels per input. Read the primary and
+    // supplier slots independently. The second ID is never used by a
+    // helper, which instead receives a peer copy in EXTRA_W.
+    #[inline(never)]
+    fn q_read(t: u32, w: u32, i: u32, supplier: bool) {
+        let base = (w - BASE) % LAYER_BYTES / 18432;
+        let primary = RING + (base + t / 8 * 13 + i) * PANEL8;
+        panel_read(t, t % 8, (x_port(t), primary, PANEL8), 0x30000 + i % 2 * 65536, 1);
+        if supplier {
+            let addr = primary + 2 * 13 * PANEL8;
+            panel_read(t, t % 8, (x_port(t), addr, PANEL8), q_extra_slot(i), 2);
+        }
+    }
+
+    #[inline(never)]
+    fn q_weights(t: u32, w: u32, supplier: bool, workers: tt::Barrier) {
+        for i in 0..13 {
+            panel_wait(1);
+            if i == 0 { workers.wait(); }
+            counter(Q_READY).swap(i + 1);
+            if supplier { panel_wait(2); }
+            if i < 12 { q_read(t, w, i + 1, supplier); }
+            if supplier {
+                // This sender waits for all four old consumers before
+                // publishing the next copy to the same receiver slots.
+                if i != 0 { counter(Q_RELEASE).wait(PARTS * i); }
+                share_panel(t, q_extra_slot(i), PANEL8, i + 1);
+            }
+            if i < 12 {
+                for half in 0..2 {
+                    counter(X_FREE).wait(i * 2 + half + 1);
+                    let peer = x_owner(13, i + 1, half, X_GLU);
+                    direct_credit(t, peer, Q_RELEASE, 2, X_REPLY);
+                }
+                // Both halves and the local W slot are now free.
+                if t < HELPERS {
+                    direct_credit(t, qkv_extra(t).0 - 16, Q_RELEASE, 2, X_REPLY);
+                }
+            }
+        }
+        workers.wait();
+    }
+
+    #[inline(never)]
+    fn projection_dma(
+        t: u32, k: u32, w: u32, paired: bool, supplier: bool, i: u32, j: u32,
+        workers: tt::Barrier, bfp: bool,
+    ) {
+        let owner = if paired || k != 13 { local_group(t) } else { t };
+        let stride = 1 + (paired || supplier) as u32;
+        let index = i * stride + j;
+        let source = |i: u32, j: u32| {
+            let group = if supplier && j == 0 {
+                qkv_share(t) / 8
+            } else {
+                owner / 8 + if paired && j != 0 { 39 } else { 0 }
+            };
+            let n = group * k + i;
+            (x_port(owner), w + n * 18432, 18432)
+        };
+        let slot = |n: u32| panel(n) + 2048;
+        if index == 0 {
+            panel_read(t, owner % 8, source(0, 0), slot(0), 1);
+            panel_wait(1);
+        }
+        let next = j + 1 == stride;
+        let col = i + next as u32;
+        if col < k {
+            panel_read(t, owner % 8, source(col, if next { 0 } else { 1 }), slot(index + 1), 2);
+        }
+        if SEED || !(supplier && j == 1) {
+            workers.wait();
+            workers.wait();
+        }
+        if SEED {
+            let src=if supplier && j==0 {EXTRA_W} else {0x40000};
+            seed_post(t,owner,src,source(i,j).1,seed_release(!paired && k==13,i));
+        }
+        if supplier && j == 0 {
+            panel_wait(2);
+            workers.wait();
+            share_panel(t, EXTRA_W, if bfp { PANEL8 } else { 65536 }, i + 1);
+        } else {
+            if SEED || !supplier {
+                workers.wait();
+                workers.wait();
+            }
+            panel_wait(2);
+        }
+        if SEED {seed_wait();}
+    }
+
+    #[inline(always)]
+    pub(crate) fn prefill<
+        const H: u32, const FAST: bool, const WIDTH: u32, const RING_READ: bool,
+    >(
+        team: &mut Team<WIDTH>, _b: u32, k: u32, groups: u32, w: u32, hi: u32, bfp: bool,
+    ) -> u32 {
+        if H == 0 {
+            prefill_projection::<WIDTH, RING_READ, 0>(team, k, groups, w, hi, bfp, H)
+        } else if H == 1 {
+            prefill_projection::<WIDTH, RING_READ, 1>(team, k, groups, w, hi, bfp, H)
+        } else if H == 4 && LEGACY_MASK {
+            // Legacy QK shares matrix_panels with projection and reaches
+            // RVV masking. Keep that specialization exclusive to TRISC2.
+            prefill_projection::<WIDTH, RING_READ, 4>(team, k, groups, w, hi, bfp, H)
+        } else {
+            prefill_projection::<WIDTH, RING_READ, 2>(team, k, groups, w, hi, bfp, H)
+        }
+    }
+
+    // Share the scheduler among TRISCs. Tensix operations stay
+    // specialized, so no RISC-V branch is added inside the matrix loop.
+    #[inline(never)]
+    #[allow(non_snake_case)]
+    fn prefill_projection<const WIDTH: u32, const RING_READ: bool, const DOMAIN: u32>(
+        team: &mut Team<WIDTH>, k: u32, groups: u32, w: u32, hi: u32, bfp: bool, hart: u32,
+    ) -> u32 {
+        macro_rules! trisc {
+            ($op:ident, $layout:tt, $($arg:expr),* $(,)?) => {
+                match hart {
+                    2 => hw_nvfp4::$op::<2, true, $layout>($($arg),*),
+                    _ if hart == 3 || (LEGACY_MASK && DOMAIN == 2) => {
+                        hw_nvfp4::$op::<3, true, $layout>($($arg),*)
+                    }
+                    _ => hw_nvfp4::$op::<4, true, $layout>($($arg),*),
+                }
+            };
+        }
+        let H = DOMAIN;
+        let t = team.t;
+        let big = true;
+        let paired = groups == 78;
+        let active = groups == 17 || t < X_CONSUMERS;
+        let supplier = groups == 17 && t >= 104;
+        let helper = groups == 17 && t < HELPERS;
+        let steps = 1 + (supplier || paired) as u32;
+        let workers = tt::Barrier::new(counter(0x1d080), counter(0x1d0c0), 4).unwrap();
+        let mut mc = 0;
+        let streamed = groups != 17;
+        // Down uses only the primary accumulator, so its four
+        // arrival and release slots are dead until the next projection.
+        let direct = RING_READ && k == 39;
+        let assist = ASSIST_EXPAND && !RING_READ && !SEED && streamed;
+        let provider = t >= 106 && t < 119;
+        for window in 0..if paired { 3 } else { 1 } {
+            let w = w + window * 13 * k * 18432;
+            let begin = clock();
+            if H == 0 && helper {
+                unsafe { (EXTRA_READY as *mut u32).write_volatile(0); }
+            }
+            let warm = RING_READ && PREFETCH_GLU && window != 0;
+            if H == 0 && RING_READ && active && !warm {
+                // The preceding phase is globally retired. Read IDs 1..D
+                // on NoC0 can overlap the first pair of X multicasts on
+                // write ID 15. Both harts manually split to 16 KiB.
+                if streamed {
+                    for n in 0..DEPTH_X { stream_read(t,w,k,paired,n); }
+                } else {
+                    q_read(t, w, 0, supplier);
+                }
+            }
+            if H == 1 {
+                counter(X_FREE).swap(0);
+                if RING_READ {
+                    // Q_RELEASE and Q_READY alias W_READY and W_FREE.
+                    counter(W_READY).swap(0);
+                    counter(W_FREE).swap(0);
+                }
+                if assist {
+                    for slot in 0..if provider { 8 } else { 1 } {
+                        counter(ASSIST + slot * 64).swap(0);
+                    }
+                }
+                for q in 0..4 {
+                    unsafe { ((X_READY + q * 64) as *mut u32).write_volatile(0); }
+                }
+                if direct {
+                    for i in 0..4 {
+                        counter(X_ARRIVALS + i * 64).swap(0);
+                    }
+                } else if !active {
+                    counter(X_ARRIVALS).swap(0);
+                    counter(X_ARRIVALS + 64).swap(0);
+                    counter(LOCAL_READY).swap(0);
+                    counter(LOCAL_FREE).swap(0);
+                }
+                if !warm { projection_multicast(t, k, 0); }
+            }
+            team.sync();
+            mc += clock().wrapping_sub(begin);
+            if H < 2 && streamed && !direct && !active {
+                relay_x(t, k, H);
+            }
+            // The X senders are distinct from all sixteen W suppliers.
+            // Each sends exactly once, after all consumers released the
+            // old half including any repeated reads for the extra panel.
+            if H == 1 && RING_READ && !streamed {
+                let step = t % 52;
+                if t < 104 && step > 0 && step < 13 {
+                    counter(Q_RELEASE).wait(120);
+                    projection_multicast(t, k, step);
+                }
+            }
+            if H == 1 && streamed && active {
+                if direct {
+                    direct_down(t);
+                } else {
+                    publish_x(t, k);
+                }
+            }
+            if assist {
+                if provider {
+                    if H == 0 {
+                        assist_feed(t, w, k, paired, workers);
+                    } else if H >= 2 {
+                        for job in 0..assist_count(k * steps) {
+                            trisc!(expand, 512, workers, panel(job) + 8 + assist_slot(job),
+                                true, true, bfp, job == 0);
+                        }
+                    }
+                } else if H == 0 && active {
+                    assist_dma(t, w, k, paired, workers, bfp);
+                }
+            }
+            if RING_READ {
+                if H == 0 && active {
+                    if streamed { stream_weights(t, w, k, paired, workers); }
+                    else { q_weights(t, w, supplier, workers); }
+                } else if H >= 2 && active {
+                    let extra = if helper { qkv_extra(t).1 } else { 0 };
+                    let (slices, right, flags) = if streamed {
+                        (k * steps * 8, slot_x(0), 1 << 17)
+                    } else {
+                        (k * if helper { 8 + EXTRA } else { 8 }, 0x30000, (extra << 18) | 768)
+                    };
+                    trisc!(matrix_run, false, workers, 0xd0000, 0x50000,
+                        hi, false, slices, true, right, 32,
+                        true, 6 | (((!paired) as u32) << 16) | flags);
+                }
+                team.sync();
+            }
+            for i in 0..if RING_READ { 0 } else { k } {
+                if H != 1 && active && !(H == 0 && assist) {
+                    for j in 0..steps {
+                        if H == 0 {
+                            projection_dma(t, k, w, paired, supplier, i, j, workers, bfp);
+                            continue;
+                        }
+                        let index = i * steps + j;
+                        let workers = if !SEED && supplier && j == 1 {
+                            tt::Barrier::new(counter(0x1d080), counter(0x1d0c0), 3).unwrap()
+                        } else {
+                            workers
+                        };
+                        let remote = assist && assist_remote(t, index);
+                        if !remote {
+                            trisc!(expand, 512,
+                                workers, panel(index) + (supplier && j == 0) as u32, true, true, bfp, index == 0,
+                            );
+                        }
+                        if supplier && j == 0 {
+                            workers.wait();
+                            continue;
+                        }
+                        let extra = if helper { qkv_extra(t).1 } else { 0 };
+                        let right = if remote { 0x30000 } else { 0x40000 };
+                        trisc!(matrix_run, false,
+                            workers, 0xd0000,
+                            if paired && j == 1 { 0x70000 } else { 0x50000 },
+                            hi, i != 0, if helper { 8+EXTRA } else { 8 }, true,
+                            right, 32,
+                            !remote,
+                            (if bfp { 6 } else { 5 }) | (((!paired) as u32) << 16)
+                                | if streamed {
+                                    (1 << 17) | (i << 10)
+                                    | (((j == 0) as u32) << 8)
+                                    | (((j + 1 == steps) as u32) << 9)
+                                } else { (extra << 18) | (i << 10) | 256 },
+                        );
+                    }
+                }
+                if !streamed || i + 1 == k {
+                    team.sync();
+                }
+                // The short and seed paths retain the team barrier
+                // before reusing the extra W and both X halves.
+                if !streamed && i + 1 < k && H == 1 {
+                    projection_multicast(t, k, i + 1);
+                    if SEED {counter(X_FREE).swap(i+1);}
+                }
+            }
+            let H = if H < 2 { H } else { hart };
+            // PAIRED_ACTIVATION
+            if active {
+                // The final team gate retires all expansion and X DMA.
+                // PACR has already put each accumulator in token order.
+                if H < 4 {
+                    scatter_projection::<RING_READ>(t, H, helper, if streamed {local_group(t)} else { t });
+                }
+                rendezvous();
+            }
+        }
+        mc
+    }
+
+    // Start the next GLU window while TRISC0 and TRISC2 perform
+    // SiLU. Matrix and DMA retire before this interval. No future
+    // matrix starts before the existing two team barriers.
+    #[inline(never)]
+    fn stream_glu_io(t: u32, h: u32, window: u32, w: u32) {
+        use super::super::peak_wire::{Writes, direction};
+        if window < 2 {
+            // NoC0 keeps the same initiator as the preceding sync,
+            // which waited for every ACK. NoC1 is independent.
+            if t == h * 52 {
+                let noc = if h == 0 { Zero } else { One };
+                xcast(t, noc, 0x90000, 0xd0000 + h * 262144, 262144);
+            }
+            // IDs 1 and 2 are idle. Retire the explicit reads
+            // before Writes::new reuses ID 1 on this NIU.
+            if h == 0 {
+                let next = w + 13 * 13 * 18432;
+                for n in 0..DEPTH_X { stream_read(t, next, 13, true, n); }
+                for n in 0..DEPTH_X { panel_wait(n + 1); }
+            }
+        }
+        let physical = local_group(t);
+        let sender = Writes::new(t, h, 8192);
+        for page in 0..8 {
+            let peer = window * 13 + physical / 8 + 13 + page / 4 * 52;
+            if direction(t, peer) == h {
+                counter(X_FREE).wait(glu_ready(page));
+                sender.send(0x30000 + page * 8192, peer,
+                    0x90000 + page % 4 * 65536 + physical % 8 * 8192);
+            }
+        }
+        sender.drain();
+    }
+
+    // Only these two TRISCs can write Dst. Each page has a separate
+    // gate before SFPU and after PACR. Signal the NoC harts on X_FREE,
+    // whose old range 1..52 expired at the matrix retirement barrier.
+    #[inline(never)]
+    fn stream_glu_pages(h: u32) {
+        let pair = tt::Barrier::new(counter(0x1d080), counter(0x1d0c0), 2).unwrap();
+        for page in 0..8 {
+            let g = 0x50000 + page * 16384;
+            if h == 2 { hw_nvfp4::load_pair(g, g + 0x20000); }
+            pair.wait();
+            if h == 4 {
+                let s = data(S, 8);
+                hw_nvfp4::silu(0x30000 + page * 8192, s[5], s[6]);
+                counter(X_FREE).swap(glu_ready(page));
+            }
+            pair.wait();
+        }
+    }
+
+    // Four independent producers, two on each network. Each owns a
+    // command buffer and the corresponding unicast transaction ID.
+    // No split requests or multicast are live here.
+    #[inline(never)]
+    fn scatter_projection<const SPLIT: bool>(t: u32, h: u32, helper: bool, primary: u32) {
+        let b = 0xffb20000u32 + ((1 - h % 2) << 16);
+        let lane = h / 2;
+        let cmd = b + (lane << 11);
+        let set = |off, v| unsafe { crate::tt_bare::dataflow::write_command(cmd, off, v) };
+        let drain = || unsafe {
+            while ((b + 0x240 + lane * 4) as *const u32).read_volatile() & 255 != 0 {}
+        };
+        let fence = crate::tt_bare::fence;
+        fence();
+        drain();
+        set(4, 0);
+        set(8, projection_xy(t));
+        set(16, 0);
+        set(24, lane << 10);
+        set(28, 0x12);
+        set(32, 256);
+        set(36, 0);
+        for pass in 0..1 + helper as u32 {
+            let (group, first) = if pass == 0 { (primary, 0) } else { qkv_extra(t) };
+            let count = if pass == 0 { 512 } else { EXTRA * 64 };
+            for i in h * count / 4..(h + 1) * count / 4 {
+                if i % 32 == 0 {
+                    drain();
+                }
+                let local = (i + t * 7) & (count - 1);
+                let c = if SPLIT && pass != 0 {
+                    q_slice(first, 8 + local / 64) * 64 + local % 64
+                } else { first * 64 + local };
+                set(0, 0x50000 + pass * 0x20000 + local * 256);
+                set(12, 0x90000 + c / 120 * 0x28000 + group * 256);
+                set(20, projection_xy(c % 120));
+                fence();
+                set(64, 1);
+                unsafe { while ((cmd + 64) as *const u32).read_volatile() != 0 {} }
+            }
+        }
+        drain();
+        fence();
+    }
+
+    // Same translated coordinates and command fields as scatter_rows.
+    fn projection_xy(t: u32) -> u32 {
+        (t % 12 + if t % 12 < 7 { 1 } else { 3 }) | ((t / 12 + 2) << 6)
+    }
+
+    // Whole-mesh multicast. One writer owns the write buffer. ID 15
+    // uses aggregate acknowledgements because one packet sent generates
+    // 120 destination ACKs. Submit at most 8 packets per command.
+    #[inline(never)]
+    fn x_begin(t: u32, noc: tt::Noc, end: u32, packet: u32) -> u32 {
+        let b = 0xffb20000u32 + ((noc as u32) << 16);
+        let read = |off:u32| unsafe { ((b + off) as *const u32).read_volatile() };
+        let cmd = b + 0x800;
+        let set = |off,v| unsafe { crate::tt_bare::dataflow::write_command(cmd, off, v) };
+        let fence = crate::tt_bare::fence;
+        if read(0x100) & 0x15000 != 0x4000 { panic!() }
+        fence();
+        let before = read(0x204);
+        let _ = unsafe { ((end - 4) as *const u32).read_volatile() };
+        fence();
+        set(4,0);
+        set(8,projection_xy(t));
+        set(16,0);
+        set(20,Mesh::ALL.address(noc));
+        set(24,15<<10);
+        // Route NoC 0 vertically first and NoC 1 horizontally first.
+        set(28, if noc as u32 == 0 { 0x30032 } else { 0x20032 });
+        set(32,packet);
+        set(36,0);
+        set(44,0);
+        before
+    }
+
+    #[inline(never)]
+    fn x_packet(noc: tt::Noc, src: u32, dst: u32) {
+        let cmd = 0xffb20800u32 + ((noc as u32) << 16);
+        let set = |off,v| unsafe { crate::tt_bare::dataflow::write_command(cmd, off, v) };
+        set(0,src);
+        set(12,dst);
+        crate::tt_bare::fence();
+        set(64,1);
+        unsafe { while ((cmd + 64) as *const u32).read_volatile() != 0 {} }
+    }
+
+    #[inline(never)]
+    fn x_finish(noc: tt::Noc, before: u32, n: u32) {
+        let b = 0xffb20000u32 + ((noc as u32) << 16);
+        let read = |off:u32| unsafe { ((b + off) as *const u32).read_volatile() };
+        let fence = crate::tt_bare::fence;
+        while read(0x204).wrapping_sub(before) < n.div_ceil(16384)*120 {}
+        fence();
+        unsafe {crate::tt_bare::dataflow::write_command(b, 0x60, 1<<15)};
+        fence();
+    }
+
+    #[inline(never)]
+    fn xcast(t: u32, noc: tt::Noc, src: u32, dst: u32, n: u32) {
+        let packet = cast_packet(n);
+        let before = x_begin(t, noc, src + n, packet);
+        let mut off = 0;
+        while off < n {
+            x_packet(noc, src + off, dst + off);
+            off += packet;
+        }
+        x_finish(noc, before, n);
+    }
+
+    #[inline(never)]
+    fn projection_multicast(t: u32, k: u32, i: u32) {
+        let second = t == x_owner(k, i, 1, X_GLU);
+        if t == x_owner(k, i, 0, X_GLU) || second {
+            let noc=if second { Zero } else { One };
+            xcast(t, noc, 0x90000, 0xd0000 + (second as u32) * 262144, 262144);
+            if i>0 {
+                // Only QKV uses this path. H0 reads with command buffer 0
+                // and IDs 1/2. H1 uses write buffer 1 and ID 15. H0 writes
+                // on the supplier tiles 104..120, disjoint from X sources.
+                unsafe {
+                    (X_REPLY as *mut u32).write_volatile(i);
+                    ((X_REPLY+64) as *mut u32).write_volatile(i);
+                }
+                xcast(t,noc,X_REPLY,qkv_ready(second as u32),128);
+            }
+        }
+    }
+
+    // Existing barriers and relay credits use acknowledged increments.
+    fn credit(t: u32, peer: u32, arrivals: u32, reply: u32) {
+        direct_credit(t, peer, arrivals, 0, reply)
+    }
+
+    // Down readers and senders own command buffers 2 and 3 respectively.
+    // Their increments are posted. Each arrival is consumed before its
+    // multicast, which also retires all credits before the next team gate.
+    #[inline(never)]
+    fn direct_credit(t: u32, owner: u32, target: u32, channel: u32, reply: u32) {
+        let cmd = 0xffb30000u32 + (channel << 11);
+        let set = |off,v| unsafe { crate::tt_bare::dataflow::write_command(cmd, off, v) };
+        crate::tt_bare::fence();
+        set(0, target);
+        set(4, 0);
+        set(8, projection_xy(owner));
+        set(12, reply);
+        set(16, 0);
+        set(20, projection_xy(t));
+        set(24, (if channel == 0 { 1 } else { channel + 1 }) << 10);
+        set(28, if channel == 0 { 0x11 } else { 1 });
+        set(32, 0x107c);
+        set(36, 0);
+        set(40, 1);
+        crate::tt_bare::fence();
+        set(64, 1);
+        unsafe { while ((cmd + 64) as *const u32).read_volatile() != 0 {} }
+        if channel == 0 {
+            unsafe { while (0xffb30244 as *const u32).read_volatile() & 255 != 0 {} }
+        }
+        crate::tt_bare::fence();
+    }
+
+    // Two otherwise idle tiles keep a three-slot queue of 128 KiB
+    // quarters. H0 and H1 own one NIU apiece. The multicast sender is
+    // fixed per NoC. Wait for every ACK before the next quarter.
+    // A relay never owns a live X source or output accumulator.
+    const LOCAL_READY: u32 = 0x80000;
+    const LOCAL_FREE: u32 = 0x80040;
+    #[inline(never)]
+    fn relay_x(t: u32, k: u32, h: u32) {
+        if t != RELAY_A && t != RELAY_B {
+            return;
+        }
+        let lane = (t == RELAY_B) as u32;
+        let noc = if h == 0 { Zero } else { One };
+        for i in 0..(k - 1) * 2 {
+            let step = i / 2 + 1;
+            let q = lane + (i % 2) * 2;
+            let local = x_relay_slot(i);
+            if h == lane {
+                counter(LOCAL_READY).wait(i + 1);
+                // The same quarter cannot generate its next release
+                // before this generation has reached every consumer.
+                counter(x_arrivals(q)).wait(step * X_CONSUMERS);
+                xcast(t, noc, local, 0xd0000 + q * 131072, 131072);
+                counter(LOCAL_FREE).swap(i + 1);
+            } else {
+                if i >= 3 {
+                    counter(LOCAL_FREE).wait(i - 2);
+                }
+                let owner = x_owner(k, step, q / 2, X_GLU);
+                transfer(t, local, owner, 0x90000 + (q % 2) * 131072, 131072, false, noc);
+                counter(LOCAL_READY).swap(i + 1);
+            }
+        }
+    }
+    #[inline(never)]
+    fn publish_x(t: u32, k: u32) {
+        for step in 1..k {
+            for q in 0..4 {
+                let epoch = 4 * step - 3 + q;
+                counter(X_FREE).wait(epoch);
+                credit(t,x_relay(q),x_arrivals(q),X_REPLY);
+            }
+        }
+    }
+
+    // Each Down X owner sends both of its 128 KiB quarters. One token
+    // per NoC serializes 76 senders, while the two NoCs can overlap.
+    // H0 reads on command buffer 0. H1 sets up buffer 1 for exactly
+    // eight 16 KiB packets per NoC, so no auto-split can be live.
+    #[inline(never)]
+    fn direct_down(t: u32) {
+        let Some((step, half)) = down_source(t, X_GLU) else { return; };
+        let index = 2 * (step - 1) + half;
+        let before0 = x_begin(t, Zero, 0xb0000, 16384);
+        let before1 = x_begin(t, One, 0xd0000, 16384);
+        for lane in 0..2 {
+            let token = X_ARRIVALS + 128 + lane * 64;
+            if index != 0 { counter(token).wait(1); }
+            counter(X_ARRIVALS + lane * 64).wait(X_CONSUMERS);
+            let noc = if lane == 0 { Zero } else { One };
+            for i in 0..8 {
+                let off = i * 16384 + lane * 131072;
+                x_packet(noc, 0x90000 + off, 0xd0000 + half * 262144 + off);
+            }
+            x_finish(noc, if lane == 0 { before0 } else { before1 }, 131072);
+            if index < 75 {
+                direct_credit(t, x_owner(39, step + half, 1 - half, X_GLU), token, 3, X_REPLY);
+            }
+        }
+    }
+
+    fn slot_x(index: u32) -> u32 {
+        0x10000 + (index % DEPTH_X) * 65536
+    }
+
+    #[inline(never)]
+    fn stream_read(t: u32, w: u32, k: u32, paired: bool, n: u32) {
+        let owner = local_group(t);
+        let base = (w - BASE) % LAYER_BYTES / 18432;
+        let index = assist_panel(owner, k, paired, n);
+        let src = (x_port(owner), RING + (base + index) * PANEL8, PANEL8);
+        panel_read(t, owner % 8, src, slot_x(n), 1+n%DEPTH_X);
+    }
+
+    #[inline(never)]
+    fn stream_weights(t: u32, w: u32, k: u32, paired: bool, workers: tt::Barrier) {
+        let count = k << paired as u32;
+        for n in DEPTH_X..count + DEPTH_X {
+            let id = 1 + n % DEPTH_X;
+            panel_wait(id);
+            let step = n - DEPTH_X + 1;
+            if step == 1 { workers.wait(); }
+            counter(W_READY).swap(step);
+            if k == 39 && step < k {
+                // Publish X retirements to the next two senders while
+                // the three TRISCs are finishing the current product.
+                for q in 0..4 {
+                    counter(X_FREE).wait(4 * step - 3 + q);
+                    let next = x_owner(k, step, q / 2, X_GLU);
+                    direct_credit(t, next, X_ARRIVALS + q % 2 * 64, 2, X_REPLY);
+                }
+            }
+            if n < count {
+                counter(W_FREE).wait(step);
+                stream_read(t, w, k, paired, n);
+            }
+        }
+        workers.wait();
+    }

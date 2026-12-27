@@ -1,0 +1,20 @@
+    // Specialize the 512-row all-worker barrier. Each row reduces on
+    // its western worker. The row leaders reduce to (0,0), which then
+    // publishes the generation in one acknowledged 64-byte multicast.
+    // Only BRISC touches the NIUs here. Its request and reply are clear
+    // before the local gate allows another hart to acquire either NIU.
+    #[inline(never)]
+    fn sync_tiles(t: u32, epoch:u32) {
+        credit(t,t/12*12,0x1c000,0x1c0c0);
+        if t%12==0 {
+            counter(0x1c000).wait(12*epoch);
+            credit(t,0,0x1c040,0x1c0c0);
+        }
+        if t==0 {
+            counter(0x1c040).wait(10*epoch);
+            unsafe { (0x1c080 as *mut u32).write_volatile(epoch); }
+            xcast(t,Zero,0x1c080,0x1c080,64);
+        } else {
+            wait_marker(0x1c080, epoch);
+        }
+    }

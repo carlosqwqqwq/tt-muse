@@ -1,0 +1,30 @@
+        if WIDTH == 0 && b == 16 {
+            if t < count {
+                if H == 2 { hw_nvfp4::load_pair(staging(0), staging(8)); }
+                rendezvous();
+                if H == 4 { super::direct_panel::tile_x(0xb0000, if WIDE { 64 } else { 16 }); }
+                rendezvous();
+                if !WIDE && H == 0 {
+                    send(t, 0xb0000, 0, 0x110000 + t * 16384, 16384);
+                }
+            }
+        } else
+        if WIDTH == 2 || WIDTH == 3 && b <= 32 {
+            if t < count {
+                // Pad only the unused token rows of short batches.
+                if H == 0 && b < 16 {
+                    data(staging(b), (16-b)*512).fill(0.);
+                }
+                rendezvous();
+                for c in (0..span).step_by(16) {
+                    if H == 2 { hw_nvfp4::load_pair(staging(c), staging(c+8)); }
+                    rendezvous();
+                    if H == 4 { super::direct_panel::tile_x(0xb0000+c*32, span); }
+                    rendezvous();
+                }
+                if H == 0 {
+                    let bytes = span * 1024;
+                    send(t, 0xb0000, 0, 0xf0000 + t * bytes, bytes);
+                }
+            }
+        } else

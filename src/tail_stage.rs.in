@@ -1,0 +1,158 @@
+// Early and 128-row matrices use up to 2 pages × 39 K panels,
+// 256-row matrices up to 4 pages × 13 panels. The 256-row fused
+// GLU already publishes its own Down input and skips this routine.
+#[inline(never)]
+pub(crate) fn stage_x<const H: u32, const WIDE: bool, const WIDTH: u32>(
+    team: &mut Team<WIDTH>,
+    b: u32,
+    count: u32,
+) {
+    use super::super::prefill_tail::{fresh_live, fresh_stage};
+    const STAGE: u32 = 0x30000;
+    const TILE: u32 = 0xb0000;
+    let t = team.t;
+    if H == 0 {
+        let owners = if WIDE { 120 } else { 64 };
+        let sends = super::super::peak_wire::Writes::new(t, 1, 2048);
+        let mut submitted = 0;
+        if count == 39 {
+            // Gate and Up are already paired by the projection scatter.
+            for j in 0..super::super::prefill_tail::fresh_glu_jobs(t, b) {
+                let token = j * 120 + t;
+                let (target, row) = fresh_stage(token % b, token / b, count);
+                sends.send(Y + j * 2048, target, STAGE + row * 2048);
+                submitted += 1;
+                if submitted % 32 == 0 {
+                    sends.drain();
+                }
+            }
+        } else if t < owners {
+            for c in (t..b).step_by(owners as usize) {
+                for j in 0..count {
+                    let panel = (j + t) % count;
+                    let (target, row) = fresh_stage(c, panel, count);
+                    let src = Y + c / owners * 0x28000 + panel * 2048;
+                    sends.send(src, target, STAGE + row * 2048);
+                    submitted += 1;
+                    if submitted % 32 == 0 {
+                        sends.drain();
+                    }
+                }
+            }
+        }
+        sends.drain();
+    }
+    team.sync();
+    let rows = fresh_live(t, count, b);
+    if rows != 0 {
+        // Keep partial pages private. Zero the missing FP32 rows
+        // before handing TRISC0 the last complete 16-row input.
+        let (bulk, missing, inactive) = super::super::prefill_tail::stage_padding(rows);
+        if WIDTH == 0 && missing != 0 {
+            if H == 4 {
+                clear_x(STAGE + rows * 2048, missing, 1);
+            }
+            rendezvous();
+        }
+        for c in (0..bulk).step_by(16) {
+            if H == 2 {
+                hw_nvfp4::load_pair(STAGE + c * 2048, STAGE + (c + 8) * 2048);
+            }
+            rendezvous();
+            if H == 4 {
+                hw_nvfp4::tile_x(TILE + c * 32);
+            }
+            rendezvous();
+        }
+        if H == 4 && WIDTH == 0 && inactive != 0 {
+            clear_x(TILE + bulk * 32, inactive, 32);
+        }
+        rendezvous();
+        if H == 0 {
+            // The first team barrier retires every source read of Y.
+            if let Some((peer, dst)) = super::super::prefill_tail::stage_gather(t, count, b) {
+                send(t, TILE, peer, dst, 65536);
+            }
+        }
+    }
+    team.sync();
+}
+
+// TRISC2 only. Clear one FP32 input suffix or the tail of 32
+// BF16 faces at pitch 2048. Bytes is always a positive multiple of 128.
+#[inline(never)]
+fn clear_x(base: u32, bytes: u32, parts: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".option push",".option arch,+zve32x",
+            "vsetvli {tmp},zero,e32,m8,ta,ma","vmv.v.i v0,0",
+            "2:","add {tmp},{p},{bytes}",
+            "3:","vse32.v v0,({p})","addi {p},{p},128","bne {p},{tmp},3b",
+            "addi {n},{n},-1","add {p},{p},{step}","bnez {n},2b",
+            ".option pop",
+            p=inout(reg)base=>_,n=inout(reg)parts=>_,tmp=out(reg) _,
+            bytes=in(reg)bytes,step=in(reg)2048u32.wrapping_sub(bytes),options(nostack)
+        );
+    }
+}
+
+// The per-channel sigmoid and multiplies have no horizontal reduction.
+// Each tile holds up to 42 complete 512-channel Gate/Up pairs. Keep
+// three disjoint pages live in the steady state. TRISC2 scales page
+// i, TRISC0 produces FP32 1+exp(-gate) for page i-1, TRISC2 finishes
+// page i-2 with the existing four reciprocal steps and ordered multiplies.
+#[inline(never)]
+fn fresh_mlp<const H: u32>(t: u32, b: u32) {
+    use super::super::prefill_tail::{fresh_glu_jobs, fresh_glu_page};
+    let jobs = fresh_glu_jobs(t, b);
+    if jobs == 0 {
+        return;
+    }
+    let s = data(S, 8);
+    let pages = jobs.div_ceil(8);
+    for i in 0..pages + 2 {
+        if H == 4 && i < pages {
+            let (tmp, gate, _, count) = fresh_glu_page(i, jobs);
+            unsafe {
+                core::arch::asm!(
+                    ".option push",".option arch,+f,+zve32f",
+                    "fmv.w.x ft0,{scale}","vsetvli {tmp},zero,e32,m8,ta,ma",
+                    "2:","vle32.v v0,({g})","addi {g},{g},128",
+                    "vfmul.vf v8,v0,ft0","vse32.v v8,({p})","addi {p},{p},128",
+                    "bne {g},{end},2b",
+                    // gate_horner uses a full 4096-element input.
+                    "beq {p},{stop},4f","vmv.v.i v0,0",
+                    "3:","vse32.v v0,({p})","addi {p},{p},128","bne {p},{stop},3b",
+                    "4:",".option pop",
+                    g=inout(reg)gate=>_,p=inout(reg)tmp=>_,end=in(reg)gate+count*2048,stop=in(reg)tmp+16384,
+                    scale=in(reg)s[5].to_bits(),tmp=out(reg) _,options(nostack)
+                );
+            }
+        }
+        if H == 2 && i != 0 && i <= pages {
+            let (tmp, ..) = fresh_glu_page(i - 1, jobs);
+            hw_nvfp4::gate_horner(tmp);
+        }
+        if H == 4 && i >= 2 {
+            let (tmp, gate, up, count) = fresh_glu_page(i - 2, jobs);
+            unsafe {
+                core::arch::asm!(
+                    ".option push",".option arch,+f,+zve32f",
+                    "fmv.w.x ft0,{one}","fmv.w.x ft1,{gscale}","fmv.w.x ft2,{uscale}",
+                    "vsetvli {tmp},zero,e32,m8,ta,ma",
+                    "2:","vle32.v v16,({p})","addi {p},{p},128",
+                    "vrsub.vx v8,v16,{seed}",
+                    ".rept 4","vfmv.v.f v24,ft0","vfnmsac.vv v24,v16,v8","vfmacc.vv v8,v24,v8",".endr",
+                    "vle32.v v0,({g})","vle32.v v16,({u})","addi {u},{u},128",
+                    "vfmul.vf v0,v0,ft1","vfmul.vf v16,v16,ft2",
+                    "vfmul.vv v0,v0,v8","vfmul.vv v0,v0,v16","vse32.v v0,({g})",
+                    "addi {g},{g},128","bne {g},{end},2b",".option pop",
+                    one=in(reg)1f32.to_bits(),gscale=in(reg)s[5].to_bits(),uscale=in(reg)s[6].to_bits(),
+                    seed=in(reg)0x7ef311c3u32,tmp=out(reg) _,g=inout(reg)gate=>_,u=inout(reg)up=>_,
+                    p=inout(reg)tmp=>_,end=in(reg)gate+count*2048,options(nostack)
+                );
+            }
+        }
+        rendezvous();
+    }
+}

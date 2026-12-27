@@ -1,0 +1,114 @@
+// All query and KV scatters have retired at team.sync(). TRISC2 has
+// exclusive access to Dst and the packer until the strip rendezvous.
+// RVV moves the K transpose / V face order without doing arithmetic.
+// PACR emits 128 or 256 exponents followed by signed mantissas.
+// The next cold matrix reinstalls the FP32 packer configuration.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+pub(crate) fn pack_strip(key: bool, fmt: u32) {
+    let faces = if key { 128 } else { 256 };
+    unsafe {
+        for (i, v) in [
+            (1, 1 << 29),
+            (24, 65535),
+            (28, 256),
+            (49, 0),
+            (71, 0),
+            (86, 0x100010),
+            (220, 0),
+            (12, 64 << 16),
+            (18, 1),
+            (68, (faces / 16) << 16),
+            (70, 9 | (fmt << 4)),
+            (40, 0),
+            (69, 0x68000 / 16 - 1),
+            (13, 16384),
+        ] {
+            tt::tensix::cfg(i, v);
+        }
+        tt::fence();
+        for word in [
+            0xb2010000, 0xb2050000, 0xb20c0000, 0xb21c0000, 0x3700000f, 0x8a00300a,
+        ] {
+            tt::tensix::op(word);
+        }
+        tt::tensix::drain();
+        for i in 0..faces {
+            let row = i / 64 * 16 + i % 16;
+            let col = i % 64 / 16 * 16;
+            let (index, stride) = if key {
+                (col * 32 + row, 128)
+            } else {
+                (row * 64 + col, 4)
+            };
+            core::arch::asm!(
+                    ".option push", ".option arch,+zve32x",
+                    "vsetivli zero,16,e32,m4,ta,ma",
+                    "vlse32.v v4,({src}),{stride}",
+                    "vse32.v v4,({dst})", ".option pop",
+                    src=in(reg)0x60000+index*4,stride=in(reg)stride,
+                    dst=in(reg)0xffbd8000u32+i*64);
+        }
+        tt::fence();
+        // Each pair of Dst loads covers four independent 16-element
+        // faces. Keep original signs in L0/L1. Reduce the two parities
+        // and rotate by 1, 2, 4 for a full row maximum in L2.
+        // 1.75 (BFP4) and 1.984375 (BFP8) times the face scale.
+        let (bias, limit) = if fmt == 7 { (21, 0xc00) } else { (17, 0xfc0) };
+        tt::tensix::op(0xb2050000);
+        for r in (0..faces).step_by(4) {
+            tt::tensix::op(0x7003e000 + r);
+            tt::tensix::op(0x7013e002 + r);
+            tt::tensix_seq!(
+                0x7d000021u32,
+                0x7d000131u32,
+                0x92000231u32,
+                0x8f000000u32,
+                0x94000233u32,
+                0x92000231u32,
+                0x8f000000u32,
+                0x94000233u32,
+                0x94000333u32,
+                0x92000231u32,
+                0x8f000000u32,
+                0x94000233u32,
+                0x94000333u32,
+                0x94000333u32,
+                0x94000333u32,
+                0x92000231u32,
+                0x8f000000u32,
+                0x83800241u32
+            );
+            // L4 = 1.5 * 2^(E+23-p), p=2 or 6. Its FP32 ULP
+            // equals one mantissa step. Clamp magnitudes first so
+            // rounding cannot promote the shared exponent.
+
+            tt::tensix::op(0x76000441 + (bias << 12));
+            tt::tensix::op(0x83000251 + (limit << 12));
+            tt::tensix::op(0x83000261 + (limit << 12));
+            tt::tensix_seq!(
+                0x7d000021u32,
+                0x7d000131u32,
+                0x92000521u32,
+                0x92000631u32,
+                0x850a2420u32,
+                0x850a3430u32,
+                0x850a2422u32,
+                0x850a3432u32,
+                0x89000200u32,
+                0x89000310u32
+            );
+            tt::tensix::op(0x7204e000 + r);
+            tt::tensix::op(0x7214e002 + r);
+        }
+        tt::tensix::op(0xa28e0800);
+        tt::tensix::drain();
+        tt::tensix::op(0x5e803c00);
+        tt::tensix::op(0x5480000f);
+        for i in 0..faces / 4 {
+            tt::tensix::op(0x50840000 + i * 4);
+            tt::tensix::op(0x41000000 + u32::from(i + 1 == faces / 4));
+        }
+        tt::tensix::drain();
+    }
+}

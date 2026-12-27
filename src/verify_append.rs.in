@@ -1,0 +1,25 @@
+                // j.start includes this node. j.address is the immutable
+                // prefix length. Only TRISC2 edits the worker's L1 copy,
+                // before matrix_run's first three-hart rendezvous.
+                let base = j.first + i * 64;
+                if H == 4 && j.tokens == 1 && base + 64 > j.address {
+                    let buf = region::<u8>(slot(i), bytes as usize);
+                    if base >= j.address && (base < 2048 || j.layer % 4 == 3) {
+                        buf.fill(0);
+                    }
+                    let mut mask = j.bank;
+                    for p in j.address..=j.start {
+                        let node = mask.trailing_zeros();
+                        mask &= mask - 1;
+                        if p >= base && p < base + 64 {
+                            let k = 0x60000 + group * 512 + node * 2048;
+                            let row = (p % 64) as usize;
+                            if bytes == BLOCK_BFP4 {
+                                hybrid::append4(buf, row, region(k, 128), region(k + 1024, 128));
+                            } else {
+                                append8(buf, row, region(k, 128), region(k + 1024, 128));
+                            }
+                        }
+                    }
+                }
+                let visible = j.visible(0, base);

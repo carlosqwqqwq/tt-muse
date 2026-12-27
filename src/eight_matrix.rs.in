@@ -1,0 +1,19 @@
+                    // One 8x16 MVMUL per output face. Address modifier 2
+                    // advances SrcA and resets SrcB after each face. The last
+                    // face advances fidelity, releasing SrcB on the last pass.
+                    unsafe {
+                        if phases == 3 {
+                            crate::tt_bare::tensix_seq!(
+                                0x26008000u32, 0x26008008u32, 0x26008010u32, 0x2600c018u32
+                            )
+                        }
+                        crate::tt_bare::tensix_seq!(
+                            0x26008000u32, 0x26008008u32, 0x26008010u32, 0x2600c018u32,
+                            0x26008000u32, 0x26008008u32, 0x26008010u32
+                        );
+                    }
+                    op(if p + 1 == panels * 8 && k == 3 {
+                        0x26c0c018
+                    } else {
+                        0x2680c018
+                    });

@@ -1,0 +1,149 @@
+// Replaces engine::device::attention only for the short matrix image.
+// Projection remains the established matrix_prefill path. No positions
+// beyond 382 are launched here. Each FP32 head retains its exact serial
+// recurrence and processes only the keys visible to this query.
+#[inline(never)]
+fn attention<const H: u32, const WIDTH: u32>(team: &mut Team<WIDTH>, b: u32, arg: u32, ybase: u32) {
+    use super::super::prefill_tail::{
+        FRESH_SPLIT, fresh_history, fresh_job, fresh_jobs, fresh_owner,
+    };
+    const Q: u32 = 0x27000;
+    const G: u32 = 0x29800;
+    const OUT: u32 = 0x2c000;
+    const ROT: u32 = R + 2 * 0x8000;
+    const RAW: u32 = 0x140000;
+    const _: () = {
+        assert!(att::DIV as u32 + 256 <= Q);
+        assert!(Q + 18 * 512 <= G && G + 18 * 512 <= OUT);
+        assert!(OUT + 18 * 512 <= 0x30000);
+        assert!(0x30000 + FRESH_SPLIT * 2048 <= Y);
+        assert!(Y + 2 * 0x28000 <= 0x110000);
+        assert!(0x110000 + (384 - FRESH_SPLIT) * 2048 <= RAW);
+        assert!(RAW + 65536 <= R);
+        assert!(ROT + 128 * 512 <= 0x180000);
+    };
+    let t = team.t;
+    let pos = arg & 0x3ffff;
+    let l = arg >> 18 & 63;
+    let rot = l % 4 != 3;
+    let jobs = fresh_jobs(t, b);
+    let table = |r| ROT + (if ybase == Y { r } else { 64 + r }) * 512;
+    if H == 4 {
+        if l == 0 {
+            // Generate only the angle tables used on this tile. Preserve
+            // them above both residual slots across all 52 layers.
+            let make = |r| {
+                angles(pos + r, att::DIV as u32);
+                unsafe {
+                    crate::tt_bare::trisc2::rvv::copy_f32(0x20400, data(table(r), 128), 512);
+                }
+            };
+            if t < b {
+                make(t);
+            }
+            for j in 0..jobs {
+                make(fresh_job(t, j).0);
+            }
+        }
+        if t < b {
+            for k in [ybase + 16384, ybase + 16896] {
+                rotate_head(k, rot, false, table(t));
+            }
+        }
+    }
+    if H == 0 && t * 32 < pos {
+        // The bank mapping changes every 32 rows. Old pages and incoming
+        // KV have disjoint destinations. Each large transfer is drained
+        // before issuing any more commands on that NoC.
+        let first = t * 32;
+        let dst = RAW;
+        let len = (pos - first).min(32) * 2048;
+        let (bank, addr) = att::address(l, first);
+        stream_io(t, bank, addr, dst, len, false);
+    }
+    rendezvous();
+    if H == 0 && t < b {
+        let (bank, addr) = att::address(l, pos + t);
+        stream_io(t, bank, addr, ybase + 16384, 2048, true);
+        send(
+            t,
+            ybase + 16384,
+            (pos + t) / 32,
+            RAW + (pos + t) % 32 * 2048,
+            2048,
+        );
+        unsafe {
+            tt::transfers_on(t, One, |q| {
+                for h in 0..32 {
+                    if h % 4 == 0 {
+                        q.barrier();
+                    }
+                    let (tile, slot) = fresh_owner(t, h);
+                    for (src, dst) in [(ybase, Q), (ybase + 18432, G)] {
+                        let remote = Peer::new(tile, loc(dst + slot * 512, 512)).unwrap();
+                        let _ = q.write(One, loc(src + h * 512, 512), remote).unwrap();
+                    }
+                }
+            });
+        }
+    }
+    team.sync();
+    if t * 32 < pos + b {
+        let dst = fresh_history(t * 32);
+        if H == 4 {
+            att::fp32_page::transpose(RAW, dst, (pos + b - t * 32).min(32));
+        }
+        rendezvous();
+        if H == 0 && t != 0 {
+            send(t, dst, 0, dst, 65536);
+        }
+    }
+    team.sync();
+    if H == 0 && t == 0 {
+        let end = (pos + b).div_ceil(32) * 32;
+        broadcast(fresh_history(0), end.min(FRESH_SPLIT) * 2048);
+        if end > FRESH_SPLIT {
+            broadcast(fresh_history(FRESH_SPLIT), (end - FRESH_SPLIT) * 2048);
+        }
+    }
+    if H == 4 {
+        for j in 0..jobs {
+            rotate_head(Q + j * 512, rot, true, table(fresh_job(t, j).0));
+        }
+    }
+    team.sync();
+    if H == 4 {
+        for j in 0..jobs {
+            let (r, h) = fresh_job(t, j);
+            let end = pos + r + 1;
+            let mut state = att::Online::new(data(OUT + j * 512, 128));
+            for first in (0..end).step_by(32) {
+                att::fp32_page::push(
+                    &mut state,
+                    Q + j * 512,
+                    fresh_history(first),
+                    h / 16,
+                    0,
+                    (end - first).min(32),
+                );
+            }
+            state.finish(data(G + j * 512, 128));
+        }
+    }
+    rendezvous();
+    if H == 0 {
+        unsafe {
+            tt::transfers_on(t, One, |q| {
+                for j in 0..jobs {
+                    if j % 8 == 0 {
+                        q.barrier();
+                    }
+                    let (r, h) = fresh_job(t, j);
+                    let remote = Peer::new(r, loc(ybase + h * 512, 512)).unwrap();
+                    let _ = q.write(One, loc(OUT + j * 512, 512), remote).unwrap();
+                }
+            });
+        }
+    }
+    team.sync();
+}

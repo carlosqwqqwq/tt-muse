@@ -1,0 +1,113 @@
+/// Streaming equivalent of tt_bare::rvv::softmax_prefill. Its fixed
+/// 64-row interface cannot consume a 16-row slice while the other rows
+/// are still being produced by SFPU. Each call owns 16 maxima, sums
+/// and running maxima. The four dense arrays stay live
+/// until the wave finishes. Beta stays in L1 through T0's
+/// final exponentiation pass. TRISC2 owns ft0..7, v0..27,
+/// vl and vtype under the RV32IM ABI.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn state_flash(chunk: u32, bank: u32) {
+    const C: [f32; 7] = [SCALE, core::f32::consts::LOG2_E, 12582912., op::HI, op::LO, -80., 1.];
+    let changed: u32;
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "flw ft0,0({c})", "flw ft1,4({c})", "flw ft2,8({c})", "flw ft3,12({c})",
+            "flw ft4,16({c})", "flw ft5,20({c})", "flw ft6,24({c})",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v4,({d}),{ds}", "vle32.v v8,({s})",
+            "vfmul.vf v4,v4,ft0", "vfsub.vv v12,v4,v8", "vmflt.vv v0,v4,v8",
+            "vfmax.vv v4,v4,v8", "vse32.v v4,({s})",
+            "vfabs.v v12,v12", "vfneg.v v12,v12", "vfmax.vf v12,v12,ft5",
+            "vfmul.vf v16,v12,ft1", "vfadd.vf v16,v16,ft2", "vsll.vi v20,v16,23",
+            "vfsub.vf v16,v16,ft2", "vfnmsac.vf v12,ft3,v16", "vfnmsac.vf v12,ft4,v16",
+            "flw ft7,0({p})", "vfmv.v.f v16,ft7",
+            ".set pf_coeff,4", ".rept 7", "flw ft7,pf_coeff({p})", "vfmv.v.f v24,ft7",
+            "vfmadd.vv v16,v12,v24", ".set pf_coeff,pf_coeff+4", ".endr",
+            "vadd.vv v16,v16,v20", "vfmv.v.f v8,ft6",
+            "vmerge.vvm v12,v8,v16,v0", "vmerge.vvm v4,v16,v8,v0",
+            "addi {s},{s},512", "vse32.v v4,({s})",
+            "addi {s},{s},256", "vse32.v v12,({s})",
+            "vmfne.vf v0,v4,ft6", "vmv.x.s {changed},v0", "fence rw,rw", ".option pop",
+            changed=lateout(reg)changed,
+            c=in(reg)C.as_ptr(), p=in(reg)op::POLY.as_ptr(), ds=in(reg)64,
+            d=in(reg)0xffbdb000u32 + bank * 64 + chunk * 1024,
+            s=inout(reg)STATE + stat_offset(chunk*16,0)=>_,
+        );
+        // OUT is unused until finish_flash, after the last rescale.
+        ((OUT + chunk * 2) as *mut u16).write(changed as u16);
+    }
+}
+
+// Both PV halves are retired. The first rows of this bank remain
+// defined through T0's copy. The next QK will clear the whole half.
+// The RV32IM ABI leaves v12..v15, vl and vtype to this TRISC2 loop.
+// Only naturally aligned 32-bit transfers touch the Dst aperture.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn put_beta(rows: u32, bank: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+zve32x",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "2:", "vle32.v v12,({beta})",
+            "vsse32.v v12,({d}),{ds}", "addi {d},{d},32",
+            "vsse32.v v12,({d}),{ds}", "addi {d},{d},992",
+            "addi {beta},{beta},64", "bne {beta},{end},2b",
+            "fence rw,rw", ".option pop",
+            d=inout(reg)0xffbd8000u32 + bank * 64=>_,
+            beta=inout(reg)STATE + stat_offset(0,3)=>_,
+            end=in(reg)STATE + stat_offset(rows,3), ds=in(reg)64,
+        );
+    }
+}
+
+// The odd-column sums start four bytes after the scratch base.
+// The packer preserved all eight lane values of every row.
+// Seven SFPU right rotations used the order 0,7,6,5,4,3,2,1 for
+// the consumed lane. All partial sums are normal positive floats, so
+// these ordered RVV additions have the same rounding. RV32IM makes
+// v0..v3, v4..v7, v8..v11, v12..v15, v16..v19, v20..v23,
+// v24..v27, vl and vtype private to this RVV sequence.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+unsafe fn sum_flash(chunk: u32, split: bool, both: bool) {
+    unsafe {
+        core::arch::asm!(
+            ".option push", ".option arch,+f,+zve32f",
+            "vsetivli zero,16,e32,m4,ta,ma",
+            "vlse32.v v24,({sum}),{ds}", "bnez {part},3f",
+            "addi {sum},{sum},56",
+            "vlse32.v v0,({sum}),{ds}",
+            "addi {sum},{sum},-8",
+            "vlse32.v v8,({sum}),{ds}",
+            "addi {sum},{sum},-8",
+            "vlse32.v v16,({sum}),{ds}",
+            "vfadd.vv v24,v24,v0",
+            "addi {sum},{sum},-8",
+            "vlse32.v v0,({sum}),{ds}",
+            "vfadd.vv v24,v24,v8",
+            "addi {sum},{sum},-8",
+            "vlse32.v v8,({sum}),{ds}",
+            "vfadd.vv v24,v24,v16",
+            "addi {sum},{sum},-8",
+            "vlse32.v v16,({sum}),{ds}",
+            "vfadd.vv v24,v24,v0",
+            "addi {sum},{sum},-8",
+            "vlse32.v v0,({sum}),{ds}",
+            "vfadd.vv v24,v24,v8",
+            "vfadd.vv v24,v24,v16",
+            "vfadd.vv v24,v24,v0", "3:",
+            "vle32.v v20,({s})", "vle32.v v4,({a})", "vle32.v v12,({beta})",
+            "vfmul.vv v24,v24,v12", "vfmacc.vv v24,v20,v4", "vse32.v v24,({s})",
+            "fence rw,rw", ".option pop",
+            s=in(reg)STATE + stat_offset(chunk*16,1), a=in(reg)STATE + stat_offset(chunk*16,2),
+            sum=inout(reg)OUT + 4100 + chunk * 1024=>_,
+            part=in(reg)u32::from(!split) | (chunk & if both { 1 } else { 3 }),
+            beta=in(reg)STATE + stat_offset(chunk*16,3),
+            ds=in(reg)64,
+        );
+    }
+}
+
