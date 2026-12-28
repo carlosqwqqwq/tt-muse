@@ -7,7 +7,7 @@ use crate::{
     nvfp4::{fp4, fp8},
     safetensors::{H, Store},
 };
-pub use gpu::forward_device;
+pub use gpu::{forward_device, preload_device};
 pub use image::{decode, preprocess};
 pub const PATCH: usize = 200092;
 const D: usize = 1536;
@@ -224,7 +224,21 @@ pub fn encode_bytes_device(
     s: &Store,
     b: &[u8],
 ) -> Result<Vec<f32>, String> {
-    device_pixels(card, s, image::process(image::decode_bytes(b)?)?)
+    let t0 = std::time::Instant::now();
+    let img = image::decode_bytes(b)?;
+    let t_dec = t0.elapsed();
+    let input = image::process(img)?;
+    let t_proc = t0.elapsed() - t_dec;
+    if std::env::var("MUSE_VISION_PROFILE").as_deref() == Ok("1") {
+        eprintln!(
+            "vision_host decode={:.1}ms resize={:.1}ms grid={}x{}",
+            t_dec.as_secs_f64() * 1000.,
+            t_proc.as_secs_f64() * 1000.,
+            input.1,
+            input.2
+        );
+    }
+    device_pixels(card, s, input)
 }
 fn device_pixels(
     card: &mut crate::p150a::Card,
@@ -334,6 +348,176 @@ fn temporal_patch_dot_includes_tail() {
     assert_eq!(dot(&x, &x), 9.);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)] // Four patch rows and four weight rows.
+unsafe fn patch_tile_4x4_avx2(
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    w0: &[f32],
+    w1: &[f32],
+    w2: &[f32],
+    w3: &[f32],
+) -> [[f32; 4]; 4] {
+    use std::arch::x86_64::*;
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c02 = _mm256_setzero_ps();
+    let mut c03 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut c12 = _mm256_setzero_ps();
+    let mut c13 = _mm256_setzero_ps();
+    let mut c20 = _mm256_setzero_ps();
+    let mut c21 = _mm256_setzero_ps();
+    let mut c22 = _mm256_setzero_ps();
+    let mut c23 = _mm256_setzero_ps();
+    let mut c30 = _mm256_setzero_ps();
+    let mut c31 = _mm256_setzero_ps();
+    let mut c32 = _mm256_setzero_ps();
+    let mut c33 = _mm256_setzero_ps();
+    let mut k = 0;
+    while k < x0.len() {
+        unsafe {
+            let xv0 = _mm256_loadu_ps(x0.as_ptr().add(k));
+            let xv1 = _mm256_loadu_ps(x1.as_ptr().add(k));
+            let xv2 = _mm256_loadu_ps(x2.as_ptr().add(k));
+            let xv3 = _mm256_loadu_ps(x3.as_ptr().add(k));
+            let wv0 = _mm256_loadu_ps(w0.as_ptr().add(k));
+            let wv1 = _mm256_loadu_ps(w1.as_ptr().add(k));
+            let wv2 = _mm256_loadu_ps(w2.as_ptr().add(k));
+            let wv3 = _mm256_loadu_ps(w3.as_ptr().add(k));
+            c00 = _mm256_fmadd_ps(xv0, wv0, c00);
+            c01 = _mm256_fmadd_ps(xv0, wv1, c01);
+            c02 = _mm256_fmadd_ps(xv0, wv2, c02);
+            c03 = _mm256_fmadd_ps(xv0, wv3, c03);
+            c10 = _mm256_fmadd_ps(xv1, wv0, c10);
+            c11 = _mm256_fmadd_ps(xv1, wv1, c11);
+            c12 = _mm256_fmadd_ps(xv1, wv2, c12);
+            c13 = _mm256_fmadd_ps(xv1, wv3, c13);
+            c20 = _mm256_fmadd_ps(xv2, wv0, c20);
+            c21 = _mm256_fmadd_ps(xv2, wv1, c21);
+            c22 = _mm256_fmadd_ps(xv2, wv2, c22);
+            c23 = _mm256_fmadd_ps(xv2, wv3, c23);
+            c30 = _mm256_fmadd_ps(xv3, wv0, c30);
+            c31 = _mm256_fmadd_ps(xv3, wv1, c31);
+            c32 = _mm256_fmadd_ps(xv3, wv2, c32);
+            c33 = _mm256_fmadd_ps(xv3, wv3, c33);
+        }
+        k += 8;
+    }
+    let hsum = |v: __m256| -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    };
+    [
+        [hsum(c00), hsum(c01), hsum(c02), hsum(c03)],
+        [hsum(c10), hsum(c11), hsum(c12), hsum(c13)],
+        [hsum(c20), hsum(c21), hsum(c22), hsum(c23)],
+        [hsum(c30), hsum(c31), hsum(c32), hsum(c33)],
+    ]
+}
+
+// Cache-blocked FP32 GEMM for patch_embedding ([M, 1176] x [1536, 1176]^T).
+// Parallelizes across patches and uses an AVX2+FMA 4x4 microkernel on x86_64.
+fn patch_linear(s: &Store, pixels: &[f32]) -> Vec<f32> {
+    const K: usize = 1176;
+    const N: usize = D;
+    let raw = s.vision("model.vision_tower.patch_embedder.patch_embedding.weight");
+    assert_eq!(raw.len(), N * K * 2);
+    let m = pixels.len() / K;
+    assert_eq!(pixels.len(), m * K);
+
+    let mut w = vec![0f32; N * K];
+    parallel(&mut w, K, |start, part| {
+        for (dr, dst) in part.as_chunks_mut::<K>().0.iter_mut().enumerate() {
+            let src = &raw[(start + dr) * K * 2..][..K * 2];
+            for (o, p) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                *o = f32::from_le_bytes([0, 0, p[0], p[1]]);
+            }
+        }
+    });
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    let mut y = vec![0f32; m * N];
+    parallel(&mut y, N, |start, part| {
+        let rows = part.len() / N;
+        // Tile output channels in 64-column strips (64 * 1176 * 4B = 301 KiB)
+        // so weights stay resident in each core's 512 KiB L2 cache.
+        for c0 in (0..N).step_by(64) {
+            let c1 = (c0 + 64).min(N);
+            let mut r = 0;
+            while r + 4 <= rows {
+                let x0 = &pixels[(start + r) * K..][..K];
+                let x1 = &pixels[(start + r + 1) * K..][..K];
+                let x2 = &pixels[(start + r + 2) * K..][..K];
+                let x3 = &pixels[(start + r + 3) * K..][..K];
+                let (o0, rest) = part[r * N..].split_at_mut(N);
+                let (o1, rest) = rest.split_at_mut(N);
+                let (o2, rest) = rest.split_at_mut(N);
+                let o3 = &mut rest[..N];
+                for c in (c0..c1).step_by(4) {
+                    let w0 = &w[c * K..][..K];
+                    let w1 = &w[(c + 1) * K..][..K];
+                    let w2 = &w[(c + 2) * K..][..K];
+                    let w3 = &w[(c + 3) * K..][..K];
+                    #[cfg(target_arch = "x86_64")]
+                    let a = if use_avx2 {
+                        unsafe { patch_tile_4x4_avx2(x0, x1, x2, x3, w0, w1, w2, w3) }
+                    } else {
+                        let mut a = [[0f32; 4]; 4];
+                        for k in 0..K {
+                            let xv = [x0[k], x1[k], x2[k], x3[k]];
+                            let wv = [w0[k], w1[k], w2[k], w3[k]];
+                            for i in 0..4 {
+                                for j in 0..4 {
+                                    a[i][j] += xv[i] * wv[j];
+                                }
+                            }
+                        }
+                        a
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let a = {
+                        let mut a = [[0f32; 4]; 4];
+                        for k in 0..K {
+                            let xv = [x0[k], x1[k], x2[k], x3[k]];
+                            let wv = [w0[k], w1[k], w2[k], w3[k]];
+                            for i in 0..4 {
+                                for j in 0..4 {
+                                    a[i][j] += xv[i] * wv[j];
+                                }
+                            }
+                        }
+                        a
+                    };
+                    o0[c..c + 4].copy_from_slice(&a[0]);
+                    o1[c..c + 4].copy_from_slice(&a[1]);
+                    o2[c..c + 4].copy_from_slice(&a[2]);
+                    o3[c..c + 4].copy_from_slice(&a[3]);
+                }
+                r += 4;
+            }
+            while r < rows {
+                let x0 = &pixels[(start + r) * K..][..K];
+                let o0 = &mut part[r * N..][..N];
+                for c in c0..c1 {
+                    o0[c] = dot(x0, &w[c * K..][..K]);
+                }
+                r += 1;
+            }
+        }
+    });
+    y
+}
+
 fn patch_embedding(
     s: &Store,
     pixels: &[f32],
@@ -341,36 +525,45 @@ fn patch_embedding(
     w: usize,
     layout: PositionLayout,
 ) -> Vec<f32> {
-    let mut x = linear(
-        s,
-        "model.vision_tower.patch_embedder.patch_embedding",
-        pixels,
-        1176,
-        false,
-    );
+    let mut x = patch_linear(s, pixels);
     let table = bf(s.vision("model.vision_tower.patch_embedder.position_embedding_table.weight"));
     let (ph, pw) = match layout {
         PositionLayout::Ij => (h, w),
         PositionLayout::Swapped => (w, h),
     };
-    for (i, row) in x.as_chunks_mut::<D>().0.iter_mut().enumerate() {
-        let coord = |j: usize, n: usize| (j as f32 + 0.5) * 32. / n as f32 - 0.5;
-        let (y, u) = (coord(i / pw, ph), coord(i % pw, pw));
-        for r in [y.floor(), y.floor() + 1.] {
-            for c in [u.floor(), u.floor() + 1.] {
-                if (0.0..32.).contains(&r) && (0.0..32.).contains(&c) {
-                    let a = (1. - (r - y).abs()) * (1. - (c - u).abs());
-                    for (d, t) in row
-                        .iter_mut()
-                        .zip(&table[(r as usize * 32 + c as usize) * D..])
-                    {
-                        *d += a * t;
+    let ln_w = bf(s.vision("model.vision_tower.ln_pre.weight"));
+    let ln_b = bf(s.vision("model.vision_tower.ln_pre.bias"));
+    parallel(&mut x, D, |start, part| {
+        for (dr, row) in part.as_chunks_mut::<D>().0.iter_mut().enumerate() {
+            let i = start + dr;
+            let coord = |j: usize, n: usize| (j as f32 + 0.5) * 32. / n as f32 - 0.5;
+            let (y, u) = (coord(i / pw, ph), coord(i % pw, pw));
+            for r in [y.floor(), y.floor() + 1.] {
+                for c in [u.floor(), u.floor() + 1.] {
+                    if (0.0..32.).contains(&r) && (0.0..32.).contains(&c) {
+                        let a = (1. - (r - y).abs()) * (1. - (c - u).abs());
+                        for (d, t) in row
+                            .iter_mut()
+                            .zip(&table[(r as usize * 32 + c as usize) * D..])
+                        {
+                            *d += a * t;
+                        }
                     }
                 }
             }
+            let mean = row.iter().map(|&v| v as f64).sum::<f64>() as f32 / D as f32;
+            let var = row
+                .iter()
+                .map(|&v| ((v - mean) as f64).powi(2))
+                .sum::<f64>() as f32
+                / D as f32;
+            let inv = (var + 1e-5).sqrt().recip();
+            for (k, p) in row.iter_mut().enumerate() {
+                *p = (*p - mean) * inv * ln_w[k] + ln_b[k];
+            }
         }
-    }
-    norm(s, "model.vision_tower.ln_pre", &x)
+    });
+    x
 }
 
 #[cfg(test)]

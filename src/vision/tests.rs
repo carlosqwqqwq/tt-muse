@@ -65,6 +65,8 @@ fn gpu_parity() {
 fn gpu_max_grid() {
     let s = Store::open(&default_model_dir());
     let mut card = Card::load(&s.model());
+    preload_device(&mut card, &s);
+    assert_eq!(card.vision_resident, gpu::resident_eligible());
     for (h, w) in [(2, 2), (64, 128), (128, 128)] {
         let pixels = fixture(h, w);
         let now = Instant::now();
@@ -86,11 +88,21 @@ fn protected(card: &mut Card, prior: Option<&[u8]>) -> Vec<u8> {
     let mut offset = 0;
     let mut tmp = vec![0; 1 << 20];
     for bank in 0..8 {
-        let end = if bank == 0 { 4_000_000_000 } else { layout::R };
-        for (start, limit) in [
-            (schedule::META, end),
-            (if bank == 0 { end } else { layout::END }, 4_000_000_000),
-        ] {
+        let mut start = schedule::META;
+        let mut ranges = Vec::new();
+        if bank != 0 {
+            if gpu::resident_eligible() {
+                for slot in 0..layout::RES_SLOTS {
+                    let base = layout::res_slot_base(slot);
+                    ranges.push((start, base));
+                    start = base + layout::RES_SLOT_BYTES;
+                }
+            }
+            ranges.push((start, layout::R));
+            start = layout::END;
+        }
+        ranges.push((start, 4_000_000_000));
+        for (start, limit) in ranges {
             for a in (start..limit).step_by(tmp.len()) {
                 let len = (limit - a).min(tmp.len() as u32);
                 let dst = &mut tmp[..len as usize];
@@ -147,7 +159,13 @@ fn gpu_preserves_state() {
         );
         assert_eq!(state.1, 512);
         let saved = protected(&mut card, None);
+        assert!(!card.vision_resident);
+        preload_device(&mut card, &s);
+        assert_eq!(card.vision_resident, gpu::resident_eligible());
+        let first = forward_device(&mut card, &s, &pixels, 18, 38, PositionLayout::Ij);
         let y = forward_device(&mut card, &s, &pixels, 18, 38, PositionLayout::Ij);
+        assert_eq!(first, y);
+        assert_eq!(card.vision_resident, gpu::resident_eligible());
         protected(&mut card, Some(&saved));
         drop(saved);
         assert_eq!(

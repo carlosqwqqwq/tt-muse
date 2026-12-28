@@ -192,29 +192,110 @@ pub fn preprocess(path: &str) -> Result<(Vec<f32>, usize, usize), String> {
 }
 pub(super) fn process((w, h, img): Image) -> Result<(Vec<f32>, usize, usize), String> {
     let (gw, gh) = grid(w, h);
+    let dst_w = gw * 14;
+    let dst_h = gh * 14;
+    let xs = taps(w, dst_w);
+    let ys = taps(h, dst_h);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16);
+
+    // Separable bicubic resize: horizontal pass quantized to u8, then vertical pass.
+    // Bit-exact equivalent to the fused 2D reference.
+    let mut horiz = vec![[0u8; 3]; h * dst_w];
+    let h_step = h.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk_idx, h_out) in horiz.chunks_mut(h_step * dst_w).enumerate() {
+            let r0 = chunk_idx * h_step;
+            let img = &img;
+            let xs = &xs;
+            scope.spawn(move || {
+                for (dr, dst_row) in h_out.chunks_exact_mut(dst_w).enumerate() {
+                    let src_row = &img[(r0 + dr) * w..][..w];
+                    for (px, xt) in dst_row.iter_mut().zip(xs.iter()) {
+                        let (mut c0, mut c1, mut c2) = (0f64, 0f64, 0f64);
+                        for &(j, b) in xt {
+                            let p = src_row[j];
+                            c0 += b * p[0] as f64;
+                            c1 += b * p[1] as f64;
+                            c2 += b * p[2] as f64;
+                        }
+                        px[0] = c0.round().clamp(0., 255.) as u8;
+                        px[1] = c1.round().clamp(0., 255.) as u8;
+                        px[2] = c2.round().clamp(0., 255.) as u8;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut out = vec![0f32; gw * gh * 1176];
+    let row_stride = gw * 1176;
+    let g_step = gh.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk_idx, out_chunk) in out.chunks_mut(g_step * row_stride).enumerate() {
+            let gy0 = chunk_idx * g_step;
+            let horiz = &horiz;
+            let ys = &ys;
+            scope.spawn(move || {
+                for (dgy, patch_row) in out_chunk.chunks_exact_mut(row_stride).enumerate() {
+                    let gy = gy0 + dgy;
+                    for dy in 0..14 {
+                        let yt = &ys[gy * 14 + dy];
+                        for gx in 0..gw {
+                            let patch = &mut patch_row[gx * 1176..][..1176];
+                            let x_base = gx * 14;
+                            for dx in 0..14 {
+                                let x = x_base + dx;
+                                let (mut c0, mut c1, mut c2) = (0f64, 0f64, 0f64);
+                                for &(r, a) in yt {
+                                    let p = horiz[r * dst_w + x];
+                                    c0 += a * p[0] as f64;
+                                    c1 += a * p[1] as f64;
+                                    c2 += a * p[2] as f64;
+                                }
+                                let idx = dy * 14 + dx;
+                                for (c, v) in [c0, c1, c2].into_iter().enumerate() {
+                                    let p = (v.round().clamp(0., 255.) as f32) / 127.5 - 1.;
+                                    patch[idx + c * 196] = p;
+                                    patch[idx + c * 196 + 588] = p;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok((out, gh, gw))
+}
+
+#[test]
+fn separable_resize_is_bit_exact() {
+    let (w, h) = (73, 59);
+    let img: Vec<[u8; 3]> = (0..w * h)
+        .map(|i| [(i * 37 % 256) as u8, (i * 73 % 256) as u8, (i * 19 % 256) as u8])
+        .collect();
+    let (fast, gh, gw) = process((w, h, img.clone())).unwrap();
     let xs = taps(w, gw * 14);
     let ys = taps(h, gh * 14);
-    let mut out = vec![0.; gw * gh * 1176];
+    let mut reference = vec![0f32; gw * gh * 1176];
     for (y, yt) in ys.iter().enumerate() {
         for (x, xt) in xs.iter().enumerate() {
             let offset = (y / 14 * gw + x / 14) * 1176 + y % 14 * 14 + x % 14;
             for c in 0..3 {
                 let mut v = 0.;
                 for &(r, a) in yt {
-                    // Quantize after each axis as in uint8 bicubic resize.
-                    let horizontal = xt
-                        .iter()
-                        .map(|&(j, b)| b * img[r * w + j][c] as f64)
-                        .sum::<f64>();
+                    let horizontal = xt.iter().map(|&(j, b)| b * img[r * w + j][c] as f64).sum::<f64>();
                     v += a * horizontal.round().clamp(0., 255.);
                 }
                 let p = (v.round().clamp(0., 255.) as f32) / 127.5 - 1.;
-                out[offset + c * 196] = p;
-                out[offset + c * 196 + 588] = p;
+                reference[offset + c * 196] = p;
+                reference[offset + c * 196 + 588] = p;
             }
         }
     }
-    Ok((out, gh, gw))
+    assert_eq!(fast, reference);
 }
 
 #[test]

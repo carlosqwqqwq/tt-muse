@@ -35,6 +35,7 @@ mod stripe;
 pub struct Card {
     pub(crate) device: Device,
     pub(crate) million: bool,
+    pub(crate) vision_resident: bool,
     #[cfg(muse_peak_million)]
     peak_million: bool,
     embedding_lut: Vec<f32>,
@@ -473,6 +474,7 @@ impl Card {
         Self {
             device,
             million,
+            vision_resident: false,
             #[cfg(muse_peak_million)]
             peak_million: million && policy::enabled(
                 cfg!(muse_peak), std::env::var("MUSE_PREFILL_1M").ok().as_deref(),

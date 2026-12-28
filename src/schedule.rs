@@ -9,7 +9,7 @@ pub fn shape(arg: u32) -> (u32, u32) {
 }
 // 32 tokens per block, 2048 bytes per token. A repeating group of
 // three ring buffers and one full layer occupies 67,108,864+1,572,864 B/bank.
-pub fn cache_base(layer: u32) -> u32 {
+pub const fn cache_base(layer: u32) -> u32 {
     0x80000000 + (layer / 4) * (67_108_864 + 3 * 524_288) + (layer % 4) * 524_288
 }
 

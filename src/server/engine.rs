@@ -167,6 +167,7 @@ impl InferenceEngine for P150<'_> {
     }
     fn load(&self) -> Card {
         let mut c = Card::load_with_kv(self.model, self.million);
+        tt_muse::vision::preload_device(&mut c, self.store);
         if let Some(s) = self.assistant.borrow_mut().as_mut() {
             s.attach(&mut c, self.model);
         }

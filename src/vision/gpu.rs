@@ -1,40 +1,84 @@
-//! P150a vision path. All device allocations alias transient prefill
-//! scratch. Decode and vision must run sequentially on the same Card.
+//! P150a vision path. Activations alias transient prefill scratch.
+//! Decode and vision must run sequentially on the same Card.
 use super::{D, H, PositionLayout, Store, bf, fp8, layout::*, patch_embedding};
 use crate::p150a::Card;
 use std::{sync::mpsc::sync_channel, thread};
 use tt_bare::{
-    Device,
+    Device, HostDma, Memory,
     dataflow::{Dram, Noc},
 };
 
 #[tt_bare::tile(
     module = "src/schedule.rs",
-    module = "src/hw_nvfp4.rs",
     module = "src/ondevice_ops.rs",
     module = "src/vision/layout.rs",
+    module = "src/vision/sfpu.rs",
     module = "src/vision/worker.rs"
 )]
 mod vision_tower {
     #[brisc]
     fn io0(t: u32, a: u32) -> u32 {
-        worker::run::<0>(t, a)
+        worker::run_fe(t, 0, a)
     }
     #[ncrisc]
     fn io1(t: u32, a: u32) -> u32 {
-        worker::run::<1>(t, a)
+        worker::run_fe(t, 1, a)
     }
     #[trisc0]
     fn unpack(t: u32, a: u32) -> u32 {
-        worker::run::<2>(t, a)
+        worker::run_fe(t, 2, a)
     }
     #[trisc1]
     fn matrix(t: u32, a: u32) -> u32 {
-        worker::run::<3>(t, a)
+        worker::run_fe(t, 3, a)
     }
     #[trisc2]
     fn pack(t: u32, a: u32) -> u32 {
-        worker::run::<4>(t, a)
+        worker::run_pack(t, a)
+    }
+}
+
+#[tt_bare::tile(
+    module = "src/schedule.rs",
+    module = "src/ondevice_ops.rs",
+    module = "src/vision/layout.rs",
+    module = "src/vision/sfpu.rs",
+    module = "src/vision/worker.rs"
+)]
+mod vision_attn {
+    #[brisc]
+    fn io0(t: u32, a: u32) -> u32 {
+        worker::run_attn_fe(t, 0, a)
+    }
+    #[ncrisc]
+    fn io1(t: u32, a: u32) -> u32 {
+        worker::run_attn_fe(t, 1, a)
+    }
+    #[trisc0]
+    fn unpack(t: u32, a: u32) -> u32 {
+        worker::run_attn_fe(t, 2, a)
+    }
+    #[trisc1]
+    fn matrix(t: u32, a: u32) -> u32 {
+        worker::run_attn_fe(t, 3, a)
+    }
+    #[trisc2]
+    fn pack(t: u32, a: u32) -> u32 {
+        worker::run_attn_pack(t, a)
+    }
+}
+
+#[tt_bare::tile(
+    module = "src/schedule.rs",
+    module = "src/ondevice_ops.rs",
+    module = "src/vision/layout.rs",
+    module = "src/vision/sfpu.rs",
+    module = "src/vision/worker.rs"
+)]
+mod vision_tail {
+    #[trisc2]
+    fn pack(t: u32, a: u32) -> u32 {
+        worker::run_tail(t, a)
     }
 }
 
@@ -75,14 +119,25 @@ macro_rules! bytes {
         }
     }};
 }
-fn upload(d: &mut Device, b: u32, addr: u32, data: &[u8]) {
-    assert!((1..=BANKS).contains(&b) && addr >= R && addr as usize + data.len() <= END as usize);
-    let mut dma = d.prepare_host_dma(0, CAP).unwrap();
+fn open_dma(d: &mut Device) -> HostDma<'_> {
+    d.prepare_host_dma(0, CAP).unwrap()
+}
+fn upload_dma_checked(dma: &mut HostDma<'_>, b: u32, addr: u32, data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap();
+    assert!((1..=BANKS).contains(&b));
+    assert!(((R..=END).contains(&addr) && len <= END - addr) || res_slot_contains(addr, len));
     for (i, part) in data.chunks(CAP).enumerate() {
         let dst = Dram::new(b, addr + (i * CAP) as u32, part.len() as u32).unwrap();
         unsafe {
             dma.upload_from(part, dst, Noc::One).unwrap();
         }
+    }
+}
+fn write_small(d: &mut Device, b: u32, addr: u32, data: &[u8]) {
+    assert!((1..=BANKS).contains(&b) && addr >= R && addr as usize + data.len() <= END as usize);
+    unsafe {
+        d.write_memory(Memory::Gddr(b as usize), addr as usize, data)
+            .unwrap();
     }
 }
 
@@ -189,7 +244,115 @@ fn pack_weights(buf: &mut Vec<u8>, mat: &[Matrix<'_>], op: u32, b: u32) {
 }
 fn launch(d: &mut Device, op: u32, count: u32) {
     let arg = count << 8 | op;
-    vision_tower(d, &[arg; 120]).unwrap();
+    let res = if op == POST || op == RMS {
+        vision_tail(d, &[arg; 120])
+    } else if op == LOCAL || op == FULL {
+        vision_attn(d, &[arg; 120])
+    } else {
+        vision_tower(d, &[arg; 120])
+    };
+    res.unwrap_or_else(|e| panic!("vision launch op={op} count={count}: {e:?}"));
+}
+
+pub fn resident_eligible() -> bool {
+    !cfg!(muse_draft_body8)
+        && std::env::var_os("MUSE_BF16_KV").is_none()
+        && std::env::var("MUSE_VISION_RESIDENT").as_deref() != Ok("0")
+}
+
+fn weight_ops() -> impl Iterator<Item = (usize, u32)> {
+    (0..50)
+        .flat_map(|l| (QKV..=DOWN).map(move |op| (l, op)))
+        .chain((ADAPT..=PROJECT).map(|op| (50, op)))
+}
+
+type WeightStream = (
+    std::sync::mpsc::Receiver<Vec<u8>>,
+    std::sync::mpsc::SyncSender<Vec<u8>>,
+);
+
+fn weight_streams<'a>(scope: &'a thread::Scope<'a, '_>, s: &'a Store) -> Vec<WeightStream> {
+    // One producer per bank. Keep enough lookahead for a full multi-layer batch.
+    let depth = LAYERS_PER_BATCH * 4 + 2;
+    let mut streams = vec![];
+    for b in 0..BANKS {
+        let (tx, rx) = sync_channel(depth);
+        let (free, take) = sync_channel(depth + 1);
+        for _ in 0..=depth {
+            free.send(Vec::new()).unwrap();
+        }
+        streams.push((rx, free));
+
+        scope.spawn(move || {
+            for (l, op) in weight_ops() {
+                let Ok(mut buf) = take.recv() else { return };
+                pack_weights(&mut buf, &matrices(s, l, op), op, b);
+                if tx.send(buf).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    streams
+}
+
+fn upload_weights(
+    dma: &mut HostDma<'_>,
+    streams: &[WeightStream],
+    addr: u32,
+    recv: &mut std::time::Duration,
+    upload: &mut std::time::Duration,
+) {
+    for (b, (rx, free)) in streams.iter().enumerate() {
+        let t = std::time::Instant::now();
+        let buf = rx.recv().unwrap();
+        *recv += t.elapsed();
+        let t = std::time::Instant::now();
+        upload_dma_checked(dma, bank(b as u32), addr, &buf);
+        *upload += t.elapsed();
+        let _ = free.send(buf);
+    }
+}
+
+fn upload_table(dma: &mut HostDma<'_>, addr: u32) {
+    let mut lut = Tables::new();
+    lut.mx.extend(lut.nv);
+    let data = bytes!(&lut.mx);
+    assert_eq!(data.len(), TABLE_BYTES as usize);
+    for b in 1..=BANKS {
+        upload_dma_checked(dma, b, addr, data);
+    }
+}
+
+/// Preload once per card, before serving the first image.
+pub fn preload_device(card: &mut Card, s: &Store) {
+    if !resident_eligible() || card.vision_resident {
+        return;
+    }
+    let start = std::time::Instant::now();
+    thread::scope(|scope| {
+        let streams = weight_streams(scope, s);
+        let mut dma = open_dma(&mut card.device);
+        let mut recv = std::time::Duration::ZERO;
+        let mut upload = std::time::Duration::ZERO;
+        for (l, op) in weight_ops() {
+            let addr = if op < ADAPT {
+                res_layer_op_addr(l, op)
+            } else {
+                res_adapter_addr(op)
+            };
+            upload_weights(&mut dma, &streams, addr, &mut recv, &mut upload);
+        }
+        upload_table(&mut dma, RES_TABLE);
+    });
+    card.vision_resident = true;
+    if std::env::var("MUSE_VISION_PROFILE").as_deref() == Ok("1") {
+        eprintln!(
+            "vision_preload total={:.1}ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+    }
 }
 
 /// Encode one preprocessed image. The shared FP32 patch embedder runs
@@ -210,128 +373,165 @@ pub fn forward_device(
             && h.checked_mul(w).is_some_and(|n| n <= MAX as usize)
     );
     assert_eq!(pixels.len(), h * w * 1176);
+    let profile = std::env::var("MUSE_VISION_PROFILE").as_deref() == Ok("1");
+    let t0 = std::time::Instant::now();
+    let resident = resident_eligible();
+    let mut dur_upload_w = std::time::Duration::ZERO;
+    if resident && !card.vision_resident {
+        preload_device(card, s);
+        dur_upload_w = t0.elapsed();
+    }
     let d = &mut card.device;
     let (order, ranges) = windows(h, w);
     let n = order.len() as u32;
     let blocks = n.div_ceil(64);
     let cells = blocks.div_ceil(4);
     let x = patch_embedding(s, pixels, h, w, layout);
-    launch(d, 0, 0);
-    for (i, idx) in order.chunks(64).enumerate() {
-        let i = i as u32;
-        let mut r = vec![0.; ROWS as usize];
-        let mut angles = vec![0f32; 64 * 96];
-        for (j, &p) in idx.iter().enumerate() {
-            r[j * D..][..D].copy_from_slice(&x[p * D..][..D]);
-            for a in 0..48 {
-                let pos = if a < 24 { p % w } else { p / w };
-                let (sin, cos) =
-                    ((pos + 1) as f32 / 10000f32.powf((a % 24) as f32 / 24.)).sin_cos();
-                angles[j * 96 + a] = sin;
-                angles[j * 96 + a + 48] = cos;
-            }
-        }
-        upload(d, bank(i), slab(R, i, ROWS * 4), bytes!(&r));
-        upload(d, bank(i), slab(ANGLES, i, 64 * 384), bytes!(&angles));
-    }
+    let t_patch = t0.elapsed() - dur_upload_w;
     let mut table = ranges;
     table.resize(256, 0);
-    for b in 1..=BANKS {
-        upload(d, b, PARAM + 90112, bytes!(&table));
-    }
-
-    let mut lut = Tables::new();
-    lut.mx.extend(lut.nv);
-    for b in 1..=BANKS {
-        upload(d, b, TABLE, bytes!(&lut.mx));
-    }
-    thread::scope(|scope| {
-        // One producer per bank. Recycle buffers and bound lookahead
-        // so the host never needs a dequantized copy of the tower.
-        let mut streams = vec![];
-        for b in 0..BANKS {
-            let (tx, rx) = sync_channel(2);
-            let (free, take) = sync_channel(3);
-            for _ in 0..3 {
-                free.send(Vec::new()).unwrap();
-            }
-            streams.push((rx, free));
-
-            scope.spawn(move || {
-                for (l, op) in (0..50)
-                    .flat_map(|l| (QKV..=DOWN).map(move |op| (l, op)))
-                    .chain((ADAPT..=PROJECT).map(|op| (50, op)))
-                {
-                    let Ok(mut buf) = take.recv() else { return };
-                    pack_weights(&mut buf, &matrices(s, l, op), op, b);
-                    if tx.send(buf).is_err() {
-                        return;
-                    }
+    {
+        let mut dma = open_dma(d);
+        let mut r = vec![0f32; ROWS as usize];
+        let mut angles = vec![0f32; 64 * 96];
+        for (i, idx) in order.chunks(64).enumerate() {
+            let i = i as u32;
+            r.fill(0.);
+            angles.fill(0.);
+            for (j, &p) in idx.iter().enumerate() {
+                r[j * D..][..D].copy_from_slice(&x[p * D..][..D]);
+                for a in 0..48 {
+                    let pos = if a < 24 { p % w } else { p / w };
+                    let (sin, cos) =
+                        ((pos + 1) as f32 / 10000f32.powf((a % 24) as f32 / 24.)).sin_cos();
+                    angles[j * 96 + a] = sin;
+                    angles[j * 96 + a + 48] = cos;
                 }
-            });
+            }
+            upload_dma_checked(&mut dma, bank(i), slab(R, i, ROWS * 4), bytes!(&r));
+            upload_dma_checked(
+                &mut dma,
+                bank(i),
+                slab(ANGLES, i, 64 * 384),
+                bytes!(&angles),
+            );
         }
-        let gemm = |d: &mut Device, op: u32| {
-            for (b, (rx, free)) in streams.iter().enumerate() {
-                let buf = rx.recv().unwrap();
-                upload(
-                    d,
-                    1 + b as u32,
-                    if op < ADAPT { COMPRESSED } else { W },
-                    &buf,
-                );
-                let _ = free.send(buf);
-            }
-            if op < ADAPT {
-                launch(d, op + EXPAND, 0);
-            }
-            launch(d, op, if op >= ADAPT { cells } else { blocks });
-        };
-        let norm = |d: &mut Device, name: &str, delta: Option<String>, op: u32| {
+        for b in 1..=BANKS {
+            upload_dma_checked(&mut dma, b, PARAM + 90112, bytes!(&table));
+        }
+        if !resident {
+            upload_table(&mut dma, TABLE);
+        }
+    }
+    launch(d, 0, 0);
+    let t_init = t0.elapsed() - dur_upload_w;
+    let mut dur_recv = std::time::Duration::ZERO;
+    let mut dur_expand = std::time::Duration::ZERO;
+    let mut dur_gemm_tower = [std::time::Duration::ZERO; 4];
+    let mut dur_gemm_adapt = std::time::Duration::ZERO;
+    let mut dur_norm_upload = std::time::Duration::ZERO;
+    let mut dur_norm_run = std::time::Duration::ZERO;
+    let mut dur_rotate = std::time::Duration::ZERO;
+    let mut dur_attn_local = std::time::Duration::ZERO;
+    let mut dur_attn_full = std::time::Duration::ZERO;
+    let mut dur_param = std::time::Duration::ZERO;
+    let mut dur_rms = std::time::Duration::ZERO;
+    let tower_addr = |l: usize, op: u32| {
+        if resident {
+            res_layer_op_addr(l, op)
+        } else {
+            COMPRESSED
+                + (l % LAYERS_PER_BATCH) as u32 * layer_compressed_bytes()
+                + op_offset_within_layer(op)
+        }
+    };
+    thread::scope(|scope| {
+        let streams = (!resident).then(|| weight_streams(scope, s));
+        let mut norm = |d: &mut Device, name: &str, delta: Option<String>, op: u32| {
+            let t = std::time::Instant::now();
             let mut data = bf(s.vision(&format!("{name}.weight")));
             data.extend(bf(s.vision(&format!("{name}.bias"))));
             if let Some(b) = delta {
                 data.extend(bf(s.vision(&b)));
             }
             for b in 1..=BANKS {
-                upload(d, b, PARAM, bytes!(&data));
+                write_small(d, b, PARAM, bytes!(&data));
             }
+            dur_norm_upload += t.elapsed();
+            let t = std::time::Instant::now();
             launch(d, op, blocks);
+            dur_norm_run += t.elapsed();
         };
-        for l in 0usize..50 {
-            let root = format!("model.vision_tower.layers.{l}");
-            norm(
-                d,
-                &format!("{root}.norm1"),
-                l.checked_sub(1)
-                    .map(|prev| format!("model.vision_tower.layers.{prev}.mlp.fc2.bias")),
-                if l == 0 { NORM } else { RESIDUAL },
-            );
-            let mut data = vec![0.; (49152 - 24576) / 4];
-            for (i, name) in names(l, QKV).iter().enumerate() {
-                data[i * D..][..D].copy_from_slice(&bf(s.vision(&format!("{name}.bias"))));
+        let mut run_tower_gemm = |d: &mut Device, l: usize, op: u32| {
+            let t = std::time::Instant::now();
+            launch(d, op + EXPAND, tower_addr(l, op) >> 8);
+            dur_expand += t.elapsed();
+            let t = std::time::Instant::now();
+            launch(d, op, blocks);
+            dur_gemm_tower[(op - QKV) as usize] += t.elapsed();
+        };
+        for batch_start in (0usize..50).step_by(LAYERS_PER_BATCH) {
+            let batch_len = LAYERS_PER_BATCH.min(50 - batch_start);
+            if let Some(streams) = &streams {
+                let mut dma = open_dma(d);
+                for l in batch_start..batch_start + batch_len {
+                    for op in QKV..=DOWN {
+                        upload_weights(
+                            &mut dma,
+                            streams,
+                            tower_addr(l, op),
+                            &mut dur_recv,
+                            &mut dur_upload_w,
+                        );
+                    }
+                }
             }
-            data.extend(bf(s.vision(&format!("{root}.mlp.fc1.bias"))));
-            data.push(f32::from_le_bytes(
-                s.vision(&format!("{root}.mlp.fc1.weight_scale_2"))
-                    .try_into()
-                    .unwrap(),
-            ));
-            data.resize(data.len() + 15, 0.);
-            for b in 1..=BANKS {
-                upload(d, b, PARAM + 24576, bytes!(&data));
+            for l in batch_start..batch_start + batch_len {
+                let root = format!("model.vision_tower.layers.{l}");
+                norm(
+                    d,
+                    &format!("{root}.norm1"),
+                    l.checked_sub(1)
+                        .map(|prev| format!("model.vision_tower.layers.{prev}.mlp.fc2.bias")),
+                    if l == 0 { NORM } else { RESIDUAL },
+                );
+                let t = std::time::Instant::now();
+                let mut data = vec![0.; (49152 - 24576) / 4];
+                for (i, name) in names(l, QKV).iter().enumerate() {
+                    data[i * D..][..D].copy_from_slice(&bf(s.vision(&format!("{name}.bias"))));
+                }
+                data.extend(bf(s.vision(&format!("{root}.mlp.fc1.bias"))));
+                data.push(f32::from_le_bytes(
+                    s.vision(&format!("{root}.mlp.fc1.weight_scale_2"))
+                        .try_into()
+                        .unwrap(),
+                ));
+                data.resize(data.len() + 15, 0.);
+                for b in 1..=BANKS {
+                    write_small(d, b, PARAM + 24576, bytes!(&data));
+                }
+                dur_param += t.elapsed();
+                run_tower_gemm(d, l, QKV);
+                let t = std::time::Instant::now();
+                launch(d, ROTATE, blocks);
+                dur_rotate += t.elapsed();
+                let t = std::time::Instant::now();
+                launch(d, if s.vision_full[l] { FULL } else { LOCAL }, n);
+                if s.vision_full[l] {
+                    dur_attn_full += t.elapsed();
+                } else {
+                    dur_attn_local += t.elapsed();
+                }
+                run_tower_gemm(d, l, OUT);
+                norm(
+                    d,
+                    &format!("{root}.norm2"),
+                    Some(format!("{root}.attn.proj.bias")),
+                    RESIDUAL,
+                );
+                run_tower_gemm(d, l, UP);
+                run_tower_gemm(d, l, DOWN);
             }
-            gemm(d, QKV);
-            launch(d, ROTATE, blocks);
-            launch(d, if s.vision_full[l] { FULL } else { LOCAL }, n);
-            gemm(d, OUT);
-            norm(
-                d,
-                &format!("{root}.norm2"),
-                Some(format!("{root}.attn.proj.bias")),
-                RESIDUAL,
-            );
-            gemm(d, UP);
-            gemm(d, DOWN);
         }
         norm(
             d,
@@ -340,12 +540,26 @@ pub fn forward_device(
             POST,
         );
         for op in ADAPT..=PROJECT {
-            gemm(d, op);
+            if let Some(streams) = &streams {
+                upload_weights(
+                    &mut open_dma(d),
+                    streams,
+                    W,
+                    &mut dur_recv,
+                    &mut dur_upload_w,
+                );
+            }
+            let t = std::time::Instant::now();
+            launch(d, op, if resident { cells | RES_FLAG } else { cells });
+            dur_gemm_adapt += t.elapsed();
         }
+        let t = std::time::Instant::now();
         launch(d, RMS, cells);
+        dur_rms += t.elapsed();
     });
+    let t_body = t0.elapsed();
     let mut result = vec![0.; order.len() / 4 * H];
-    let mut dma = d.prepare_host_dma(0, CAP).unwrap();
+    let mut dma = open_dma(d);
     for (i, idx) in order.chunks(256).enumerate() {
         let i = i as u32;
         let addr = slab(R, i, 64 * 6656 * 4);
@@ -368,12 +582,51 @@ pub fn forward_device(
             }
         }
     }
+    if profile {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.;
+        eprintln!(
+            "vision_profile {h}x{w} ({} tokens): total={:.1}ms patch={:.1} init_up={:.1} recv_wait={:.1} upload_w={:.1} expand={:.1} qkv={:.1} out={:.1} up={:.1} down={:.1} adapt={:.1} norm_up={:.1} norm_run={:.1} param_up={:.1} rotate={:.1} attn_local={:.1} attn_full={:.1} rms={:.1} download={:.1}",
+            order.len() / 4,
+            ms(t0.elapsed()),
+            ms(t_patch),
+            ms(t_init - t_patch),
+            ms(dur_recv),
+            ms(dur_upload_w),
+            ms(dur_expand),
+            ms(dur_gemm_tower[0]),
+            ms(dur_gemm_tower[1]),
+            ms(dur_gemm_tower[2]),
+            ms(dur_gemm_tower[3]),
+            ms(dur_gemm_adapt),
+            ms(dur_norm_upload),
+            ms(dur_norm_run),
+            ms(dur_param),
+            ms(dur_rotate),
+            ms(dur_attn_local),
+            ms(dur_attn_full),
+            ms(dur_rms),
+            ms(t0.elapsed() - t_body),
+        );
+    }
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_image_sizes() {
+        for (name, image) in [
+            ("vision_tower", vision_tower_image()),
+            ("vision_attn", vision_attn_image()),
+            ("vision_tail", vision_tail_image()),
+        ] {
+            let size = image.bytes().len();
+            eprintln!("{name} {size:#x} bytes");
+            assert!(size < 0xb000);
+        }
+    }
+
     #[test]
     fn window_order_and_merge() {
         for (h, w) in [

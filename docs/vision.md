@@ -4,17 +4,31 @@ The CLI and HTTP worker borrow the text decoder's `&mut Card` for each image. Th
 
 ## Execution
 
-1. The shared host path resizes the image, embeds the patches, interpolates the position table and applies the input LayerNorm. The host prepares the sine and cosine table from the original raster coordinates. Swapping the dimensions for positional interpolation leaves RoPE coordinates unchanged.
+1. The shared host path resizes the image with a bit-exact separable multi-threaded bicubic pass, runs the FP32 patch embedder (AVX2+FMA L2-tiled microkernel on x86_64), interpolates the position table, and applies the input LayerNorm. The host prepares the sine and cosine table from the original raster coordinates. Swapping the dimensions for positional interpolation leaves RoPE coordinates unchanged.
 2. The [host scheduler](../src/vision/gpu.rs) places patches in 32×32 window order, keeping each 2×2 cell together. Both dimensions are even. Every window except the last has at least one side of length 32, so its patch count is divisible by 64. Only the last slab can need padding. Each query slab has a single window start and valid key count.
-3. Seven host producers pack checkpoint data into bounded queues. HostDma sends compressed MXFP8 and NVFP4 pages with their block scales. The [worker](../src/vision/worker.rs) expands each 64×256 page into transposed FP16 faces on the card. For NVFP4 it applies the tensor scale after accumulation and before bias and GELU. The host converts the adapter and projection from BF16 to FP16 during packing. Values below normal FP16 range are flushed on weight conversion.
-4. The 120 tiles compute the tower and adapter with FP32 accumulation. The residual stream stays in FP32 across all 50 layers. Each attention job handles one head and 64 queries. It streams up to 1,024 keys at a time, masks padding, and rescales the running sum and weighted values when the running maximum changes. This bounds score storage at 256 KiB per tile even for 16,384 keys. The checkpoint selects local or full attention per layer.
-5. Post-tower LayerNorm writes the four patches of each cell in channel-major order into the first adapter operand. After the two GELU projections, final projection and RMSNorm, the host reads back FP32 rows and scatters them into raster order.
+3. By default (`MUSE_VISION_RESIDENT != 0`, and when neither `MUSE_BF16_KV` nor `muse_draft_body8` is active), `preload_device` uploads all 50 compressed layers (MXFP8 + NVFP4), the BF16→FP16 adapter/projection weights, and the conversion LUT once into five 60 MiB/bank resident slots on banks 1–7 (~667 ms one-time; preloaded at `--serve` startup). Subsequent images incur `0 ms` weight upload. When residency is disabled or ineligible, seven host producers stream four-layer batches over `HostDma` into transient `COMPRESSED` scratch.
+4. Three RV32/Tensix tile programs run on all 120 tiles with strict `HiFi3` FP16×FP16 math and FP32 accumulation (`vision_tower` for 3-stage pipelined weight expansion, double-buffered / Resident-X GEMM with fused 32-wide SFPU deg-9 GELU + FP16 PACR, 3-stage 3-pass fused RVV LayerNorm, and 3-stage fused RVV RoPE; `vision_attn` for Multi-Q 512-key 1-pass in-Dst SFPU FlashAttention with zero score L1 round-trip; `vision_tail` for post-tower LayerNorm and final RMSNorm). The residual stream stays in FP32 across all 50 layers.
+5. Post-tower LayerNorm writes the four patches of each cell in channel-major order into the first adapter operand. After the two GELU projections, final projection, and RMSNorm, the host reads back FP32 rows and scatters them into raster order.
 
 ## Memory ownership
 
-Vision borrows prefill scratch only during the call. Bank 0 contains the [native DFlash2 vocabulary shard](../src/draft_layout.rs.in) at `0xe8200000`, inside the nominal scratch interval. All vision transfers use banks 1–7. Tile reads use NoC 0 and writes use NoC 1.
+Vision uses banks 1–7 exclusively and never touches bank 0 (which holds the [native DFlash2 vocabulary shard](../src/draft_layout.rs.in) at `0xe8200000`). Tile reads use NoC 0 and writes use NoC 1.
 
-The [shared layout](../src/vision/layout.rs) reserves at most 37 slabs of 64 patches per bank. Its compile-time checks cover the bounds of each GEMM, the final output, and separation from persistent regions. The table gives per-bank offsets in bytes and capacities in KiB.
+### Resident weight slots (banks 1–7, read-only during inference)
+
+Five 60 MiB/bank slots (`300 MiB/bank` total) live strictly above `KV_1M` (`0x80000000..0x9d92e000`), strictly below `PACKED` (`0xb5400000..0xc362e000`), and strictly above the first 4 MiB (16,384 tokens) of each global FP32 KV allocation (`cache_base(35 + k * 4) + 0x400000`), so they coexist with both 1M Hybrid and BFP8 256K KV modes:
+
+| Slot | Range (banks 1–7) | MiB/bank | Contents |
+| --- | ---: | ---: | --- |
+| Slot 0 | `0xa1180000..0xa4d80000` | 60 | Vision layers 0–11 compressed weights (55.8 MiB) |
+| Slot 1 | `0xa5300000..0xa8f00000` | 60 | Vision layers 12–23 compressed weights (55.8 MiB) |
+| Slot 2 | `0xa9480000..0xad080000` | 60 | Vision layers 24–35 compressed weights (55.8 MiB) |
+| Slot 3 | `0xad600000..0xb1200000` | 60 | Vision layers 36–47 compressed weights (55.8 MiB) |
+| Slot 4 | `0xb1780000..0xb5380000` | 60 | Vision layers 48–49 (9.3 MiB), adapter/projection (19.7 MiB), LUT (136 KiB) |
+
+### Transient scratch (banks 1–7, borrowed only during the call)
+
+The [shared layout](../src/vision/layout.rs) reserves at most 37 slabs of 64 patches per bank. Its compile-time checks cover the bounds of each GEMM, the final output, resident slot alignment, and separation from persistent regions.
 
 | Buffer | Start | KiB | Uses over time |
 | --- | ---: | ---: | --- |
@@ -25,21 +39,26 @@ The [shared layout](../src/vision/layout.rs) reserves at most 37 slabs of 64 pat
 | W | `0xec590000` | 12,288 | Current expanded weights |
 | ANGLES | `0xed190000` | 888 | RoPE coefficients |
 | PARAM | `0xed26e000` | 128 | Layer parameters and window ranges |
-| TABLE | `0xed28e000` | 136 | Weight conversion tables |
-| COMPRESSED | `0xed2b0000` | 3,072 | Checkpoint pages |
+| TABLE | `0xed28e000` | 136 | Streaming weight conversion tables |
+| COMPRESSED | `0xed2b0000` | 19,520 | 4-layer streaming fallback buffer (`MUSE_VISION_RESIDENT=0`) |
 
-The exclusive end is `0xed5b0000`. The final RMSNorm reads only Z and can overwrite both R and X. No image-specific GDDR6 allocation survives a call.
+The exclusive scratch end is `0xee5c0000` (`<= 4,000,000,000`). The final RMSNorm reads only Z and can overwrite both R and X. Set `MUSE_VISION_PROFILE=1` to print per-stage timings.
 
-See the [hardware test instructions](../CONTRIBUTING.md#vision-on-card-0) for the comparison with CPU FP32, grid limits and mid-conversation state checks.
+See the [hardware test instructions](../CONTRIBUTING.md#vision-on-card-0) for the comparison with CPU FP32, grid limits, and mid-conversation state checks.
 
 ## Measured encoder performance
 
-The [parity test](../src/vision/tests.rs) used the Muse-Glimmer-1.5-30B-NVFP4 checkpoint and a blue circle on a gradient. Each row is one release-mode run on an AMD Ryzen 7 5700X and Blackhole P150a Card 0. Timing starts with preprocessed pixels and ends with host FP32 embeddings. It includes patch embedding, weight packing, transfers and output reordering. It excludes model loading, image decoding, resizing and text generation. Cosine and maximum absolute error cover all output elements together.
+Measured with the Muse-Glimmer-1.5-30B-NVFP4 checkpoint on Blackhole P150a Card 0 (release build, strict `HiFi3`, resident weights after 666.5 ms one-time preload). Timing starts with preprocessed pixels and ends with host FP32 embeddings.
 
-| Patch grid | Layout | Tokens | CPU FP32 (s) | P150a (s) | Speedup | Cosine | Max absolute error |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 18×38 | Swapped | 171 | 19.029753 | 1.074945 | 17.703× | 0.9999168550 | 1.022942 |
-| 32×32 | Ij | 256 | 32.275546 | 1.310028 | 24.637× | 0.9998760548 | 1.408725 |
-| 64×64 | Ij | 1,024 | 185.178218 | 2.414663 | 76.689× | 0.9995879192 | 5.457521 |
+| Patch grid | Tokens | Streaming (s) | Resident (s) | Cosine vs CPU FP32 |
+| --- | ---: | ---: | ---: | ---: |
+| 2×2 | 1 | 0.890 | 0.227 | — |
+| 18×38 | 171 | 1.017 | — | 0.999863 |
+| 32×32 | 256 | 1.117 | — | 0.999856 |
+| 64×64 | 1,024 | 1.627 | — | 0.999688 |
+| 64×128 | 2,048 | 2.286 | 1.621 | — |
+| 78×138 (FHD 1920×1080 PNG e2e) | 2,691 | — | 2.305 (2.323 e2e) | — |
+| 96×170 (4K 3840×2160 PNG e2e) | 4,080 | — | 3.585 (3.641 e2e) | — |
+| 128×128 (4K max) | 4,096 | 4.269 | 3.606 | — |
 
-The larger 64×128 and 128×128 runs took 4.719222 s and 11.263646 s respectively. Those checks covered shape and per-row RMS only. In each KV mode the state test compared 30,716,739,584 protected bytes before and after encoding, then continued a 512-token prefix with 171 image rows.
+In both 1M Hybrid and BFP8 256K KV modes, `gpu_preserves_state` verifies 28,396,830,720 protected bytes (including all of bank 0, all KV caches, the first 4 MiB of every legacy FP32 KV layer, and all LLM/DFlash2 weights) before and after consecutive resident encodes, confirming bit-identical embeddings and exact decode resumption at token 683.
